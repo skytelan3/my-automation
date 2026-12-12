@@ -79,12 +79,23 @@ class _FakeElement:
     on_fill: Any
     on_click: Any
     on_press: Any
+    on_type: Any = None
+    disabled: bool = False
 
     def is_visible(self) -> bool:
         return self.visible
 
+    def is_disabled(self) -> bool:
+        return self.disabled
+
     def fill(self, value: str) -> None:
         self.on_fill(self.selector, value)
+
+    def type(self, value: str, delay: int = 0) -> None:
+        if self.on_type is not None:
+            self.on_type(self.selector, value)
+        else:
+            self.on_fill(self.selector, value)
 
     def click(self) -> None:
         self.on_click(self.selector)
@@ -172,8 +183,19 @@ class _FakePage:
 
         def on_fill(sel: str, val: str) -> None:
             self.filled.append((sel, val))
+            if val and snap.get("unlock_button_on_input"):
+                for btn in buttons:
+                    btn["disabled"] = False
 
-        def on_click(sel: str) -> None:
+        def on_type(sel: str, val: str) -> None:
+            self.filled.append((sel, val))
+            for btn in buttons:
+                btn["disabled"] = False
+
+        def on_input_click(sel: str) -> None:
+            self.clicked.append(sel)
+
+        def on_button_click(sel: str) -> None:
             self.clicked.append(sel)
             self._advance()
 
@@ -183,7 +205,7 @@ class _FakePage:
 
         if selector == 'input[maxlength="1"]':
             matches = [
-                _FakeElement(selector, bool(inp.get("visible")), on_fill, on_click, on_press)
+                _FakeElement(selector, bool(inp.get("visible")), on_fill, on_input_click, on_press, on_type)
                 for inp in inputs
                 if str(inp.get("maxlength") or "") == "1"
             ]
@@ -192,14 +214,28 @@ class _FakePage:
         if "input" in selector and "submit" not in selector:
             if 'type="password"' in selector:
                 matches = [
-                    _FakeElement(selector, bool(inp.get("visible")), on_fill, on_click, on_press)
+                    _FakeElement(selector, bool(inp.get("visible")), on_fill, on_input_click, on_press, on_type)
                     for inp in inputs
                     if inp.get("type") == "password"
                 ]
                 return _FakeLocator(matches)
+            if 'placeholder*="인증번호"' in selector:
+                matches = [
+                    _FakeElement(selector, bool(inp.get("visible")), on_fill, on_input_click, on_press, on_type)
+                    for inp in inputs
+                    if "인증번호" in str(inp.get("placeholder") or "")
+                ]
+                return _FakeLocator(matches)
+            if 'placeholder*="OTP"' in selector:
+                matches = [
+                    _FakeElement(selector, bool(inp.get("visible")), on_fill, on_input_click, on_press, on_type)
+                    for inp in inputs
+                    if "otp" in str(inp.get("placeholder") or "").lower()
+                ]
+                return _FakeLocator(matches)
             if 'type="text"' in selector or "otp" in selector.lower() or "one-time-code" in selector or "numeric" in selector or 'maxlength="6"' in selector:
                 matches = [
-                    _FakeElement(selector, bool(inp.get("visible")), on_fill, on_click, on_press)
+                    _FakeElement(selector, bool(inp.get("visible")), on_fill, on_input_click, on_press, on_type)
                     for inp in inputs
                     if inp.get("type") in {"text", "tel", "number", None}
                 ]
@@ -207,10 +243,46 @@ class _FakePage:
             return _FakeLocator([])
 
         if "button" in selector or "submit" in selector:
+            if ":has-text(" in selector:
+                target_text = selector.split(':has-text("', 1)[1].split('")', 1)[0]
+                matches = [
+                    _FakeElement(
+                        selector,
+                        bool(btn.get("visible")),
+                        on_fill,
+                        on_button_click,
+                        on_press,
+                        disabled=bool(btn.get("disabled", False)),
+                    )
+                    for btn in buttons
+                    if btn.get("visible") and target_text in str(btn.get("text") or "")
+                ]
+                return _FakeLocator(matches)
+            if 'type="submit"' in selector:
+                matches = [
+                    _FakeElement(
+                        selector,
+                        bool(btn.get("visible")),
+                        on_fill,
+                        on_button_click,
+                        on_press,
+                        disabled=bool(btn.get("disabled", False)),
+                    )
+                    for btn in buttons
+                    if btn.get("visible") and btn.get("type") == "submit"
+                ]
+                return _FakeLocator(matches)
             matches = [
-                _FakeElement(selector, bool(btn.get("visible")), on_fill, on_click, on_press)
+                _FakeElement(
+                    selector,
+                    bool(btn.get("visible")),
+                    on_fill,
+                    on_button_click,
+                    on_press,
+                    disabled=bool(btn.get("disabled", False)),
+                )
                 for btn in buttons
-                if btn.get("visible") and (btn.get("type") == "submit" or "button" in selector)
+                if btn.get("visible")
             ]
             return _FakeLocator(matches)
 
@@ -280,6 +352,7 @@ def _home_snapshot() -> dict[str, Any]:
 def test_pure_detection_helpers() -> None:
     assert extract_origin("https://watchtek.daouoffice.com/login?next=/app") == "https://watchtek.daouoffice.com"
     assert is_login_or_auth_url("https://watchtek.daouoffice.com/login") is True
+    assert is_login_or_auth_url("https://watchtek.daouoffice.com/tfa?nextUrl=%2F") is True
     assert is_login_or_auth_url("https://watchtek.daouoffice.com/login/otp") is True
     assert is_login_or_auth_url("https://watchtek.daouoffice.com/") is True
     assert is_login_or_auth_url("https://watchtek.daouoffice.com/home") is False
@@ -289,6 +362,7 @@ def test_pure_detection_helpers() -> None:
     assert has_captcha_signals({"body_text": "자동입력 방지 문자를 입력하세요"}) is True
     assert has_captcha_signals(_login_snapshot()) is False
 
+    assert has_otp_signals({"url": "https://watchtek.daouoffice.com/tfa?nextUrl=%2F"}) is True
     assert has_otp_signals(_otp_snapshot(split_boxes=False)) is True
     assert has_otp_signals(_otp_snapshot(split_boxes=True)) is True
     assert has_otp_signals(_login_snapshot()) is False
@@ -583,4 +657,58 @@ def test_otp_submit_waits_for_async_redirect_and_succeeds_in_one_attempt(
     assert res.status == "logged_in_with_otp"
     assert res.otp_attempts == 1
     assert len(tg.prompts) == 1
+    assert res.current_url == "https://watchtek.daouoffice.com/home"
+
+
+def test_watchtek_tfa_route_and_placeholder_input_succeeds_first_try(
+    tmp_path: Path,
+) -> None:
+    cfg = _make_cfg(tmp_path)
+    vault = _FakeVault()
+    tg = _FakeTelegram([OtpResult(ok=True, otp_code="654321", user_message_deleted=True)])
+    context = _FakeContext()
+
+    watchtek_tfa_snap = {
+        "url": "https://watchtek.daouoffice.com/tfa?nextUrl=%2F",
+        "title": "",
+        "unlock_button_on_input": True,
+        "inputs": [
+            {
+                "id": None,
+                "name": None,
+                "type": "text",
+                "class": "wI-Dia_Input",
+                "placeholder": "2차 인증번호를 입력해 주세요.",
+                "visible": True,
+            }
+        ],
+        "buttons": [
+            {"tag": "button", "type": "button", "text": "", "class": "ZTeada_close", "visible": True, "disabled": False},
+            {"tag": "button", "type": "button", "text": "로그인", "class": "wzKvsq_Button", "visible": True, "disabled": True},
+        ],
+        "iframes": [],
+        "images": [],
+        "error_texts": [],
+        "body_text": "2차 인증 기기로 등록된 모바일 앱을 열어 OTP 인증 번호를 확인 후 정확하게 입력해주세요.",
+    }
+    page = _FakePage(
+        "https://watchtek.daouoffice.com/login",
+        [_login_snapshot(), watchtek_tfa_snap, _home_snapshot()],
+    )
+
+    res = DaouOfficeAuthService(
+        cfg,
+        vault=vault,
+        telegram=tg,
+        browser_runner=lambda _h, _s, fn: fn(context, page),
+        probe_timeout_ms=100,
+        probe_min_settle_ms=0,
+        post_submit_timeout_ms=500,
+    ).login()
+
+    assert res.ok is True
+    assert res.status == "logged_in_with_otp"
+    assert res.otp_attempts == 1
+    assert ('input[placeholder*="인증번호"]', "654321") in page.filled
+    assert 'button:has-text("로그인")' in page.clicked
     assert res.current_url == "https://watchtek.daouoffice.com/home"

@@ -20,7 +20,7 @@ DEFAULT_STORAGE_STATE_FILENAME = "storage_state.json"
 DEFAULT_MAX_OTP_ATTEMPTS = 3
 DEFAULT_OTP_TIMEOUT_SECONDS = 120
 
-_AUTH_PATH_PREFIXES = ("/login", "/otp", "/2fa", "/second-auth", "/mfa", "/sso")
+_AUTH_PATH_PREFIXES = ("/login", "/tfa", "/otp", "/2fa", "/second-auth", "/mfa", "/sso")
 _OTP_BODY_KEYWORDS = (
     "otp",
     "2차 인증",
@@ -138,7 +138,7 @@ def has_otp_signals(snapshot: dict[str, Any]) -> bool:
     """Detect whether a page snapshot represents a 2FA / OTP entry screen."""
     url = str(snapshot.get("url") or "")
     path = (urlsplit(url).path or "").lower()
-    if any(token in path for token in ("/otp", "/2fa", "/second-auth", "/mfa")):
+    if any(token in path for token in ("/tfa", "/otp", "/2fa", "/second-auth", "/mfa")):
         return True
 
     visible_inputs = [
@@ -372,6 +372,7 @@ def _fill_and_submit_otp(page: Any, otp_code: str) -> bool:
     except Exception:
         visible_split = []
 
+    otp_input: Any | None = None
     if len(visible_split) == 6 and len(otp_code) == 6:
         for box, ch in zip(visible_split, otp_code):
             box.fill(ch)
@@ -380,6 +381,8 @@ def _fill_and_submit_otp(page: Any, otp_code: str) -> bool:
         otp_input = _find_first_visible(
             page,
             [
+                'input[placeholder*="인증번호"]',
+                'input[placeholder*="OTP" i]',
                 'input[autocomplete="one-time-code"]',
                 'input[name*="otp" i]',
                 'input[id*="otp" i]',
@@ -393,6 +396,10 @@ def _fill_and_submit_otp(page: Any, otp_code: str) -> bool:
         )
         if otp_input is None:
             return False
+        try:
+            otp_input.click()
+        except Exception:
+            pass
         otp_input.fill("")
         otp_input.fill(otp_code)
         last_focused = otp_input
@@ -409,6 +416,17 @@ def _fill_and_submit_otp(page: Any, otp_code: str) -> bool:
         ],
     )
     if submit_btn is not None:
+        if hasattr(submit_btn, "is_disabled"):
+            try:
+                if submit_btn.is_disabled() and otp_input is not None and hasattr(otp_input, "type"):
+                    otp_input.fill("")
+                    otp_input.type(otp_code, delay=30)
+                for _ in range(20):
+                    if not submit_btn.is_disabled():
+                        break
+                    page.wait_for_timeout(100)
+            except Exception:
+                pass
         submit_btn.click()
     else:
         last_focused.press("Enter")
@@ -536,7 +554,7 @@ class DaouOfficeAuthService:
         browser_runner: Callable[[bool, Path | None, Callable[[Any, Any], Any]], Any] | None = None,
         probe_timeout_ms: int = 8000,
         probe_min_settle_ms: int = 1000,
-        post_submit_timeout_ms: int = 10000,
+        post_submit_timeout_ms: int = 15000,
     ) -> None:
         self.cfg = cfg or load_config()
         self.vault = vault or GcpVaultService(self.cfg)
