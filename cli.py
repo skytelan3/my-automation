@@ -8,7 +8,12 @@ import getpass
 import json
 import sys
 
-from src.apps.daouoffice import DaouOfficeAuthError, DaouOfficeAuthService
+from src.apps.daouoffice import (
+    DaouOfficeAuthError,
+    DaouOfficeAuthService,
+    DaouOfficeWorklogError,
+    DaouOfficeWorklogService,
+)
 from src.core.config import load_config
 from src.core.telegram import TelegramApiError, TelegramService, discover_chat_ids
 from src.core.vault import GcpVaultService
@@ -130,6 +135,55 @@ def cmd_telegram_approval(summary: str, timeout: int) -> int:
     return 0 if result.ok else 1
 
 
+def cmd_daouoffice_sync_catalog(pages: int = 3) -> int:
+    """Sync DaouOffice DX-part categories and contacts to local cache."""
+    try:
+        res = DaouOfficeWorklogService(load_config()).sync_catalog(collab_scan_pages=pages)
+    except (FileNotFoundError, ValueError, DaouOfficeWorklogError, RuntimeError) as exc:
+        print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False, indent=2))
+        return 1
+    print(json.dumps(res, ensure_ascii=False, indent=2))
+    return 0 if res.get("ok") else 1
+
+
+def cmd_daouoffice_catalog(section: str = "summary", query: str | None = None) -> int:
+    """Print cached DaouOffice worklog categories or contacts."""
+    try:
+        res = DaouOfficeWorklogService(load_config()).get_catalog_info(
+            section=section, query=query
+        )
+    except (FileNotFoundError, ValueError, DaouOfficeWorklogError, RuntimeError) as exc:
+        print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False, indent=2))
+        return 1
+    print(json.dumps(res, ensure_ascii=False, indent=2))
+    return 0 if res.get("ok") else 1
+
+
+def cmd_daouoffice_worklogs(
+    period: str = "today",
+    reference_date: str | None = None,
+    start_date: str | None = None,
+    end_date: str | None = None,
+    member_names: list[str] | None = None,
+    include_details: bool | None = None,
+) -> int:
+    """Query DX-part team worklogs for today, week, month, or custom range."""
+    try:
+        res = DaouOfficeWorklogService(load_config()).get_team_worklogs(
+            period=period,
+            reference_date=reference_date,
+            start_date=start_date,
+            end_date=end_date,
+            member_names=member_names,
+            include_details=include_details,
+        )
+    except (FileNotFoundError, ValueError, DaouOfficeWorklogError, RuntimeError) as exc:
+        print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False, indent=2))
+        return 1
+    print(json.dumps(res, ensure_ascii=False, indent=2))
+    return 0 if res.get("ok") else 1
+
+
 def cmd_daouoffice_status(check_live: bool = True) -> int:
     """Check saved DaouOffice session state."""
     try:
@@ -166,6 +220,55 @@ def cmd_daouoffice_login(
         return 1
     print(json.dumps(result.to_dict(), ensure_ascii=False, indent=2))
     return 0 if result.ok else 1
+
+
+def cmd_daouoffice_sync_catalog(pages: int = 3) -> int:
+    """Sync DaouOffice DX-part categories and contacts to local cache."""
+    try:
+        res = DaouOfficeWorklogService(load_config()).sync_catalog(collab_scan_pages=pages)
+    except (FileNotFoundError, ValueError, DaouOfficeWorklogError, RuntimeError) as exc:
+        print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False, indent=2))
+        return 1
+    print(json.dumps(res, ensure_ascii=False, indent=2))
+    return 0 if res.get("ok") else 1
+
+
+def cmd_daouoffice_catalog(section: str = "summary", query: str | None = None) -> int:
+    """Print cached DaouOffice worklog categories or contacts."""
+    try:
+        res = DaouOfficeWorklogService(load_config()).get_catalog_info(
+            section=section, query=query
+        )
+    except (FileNotFoundError, ValueError, DaouOfficeWorklogError, RuntimeError) as exc:
+        print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False, indent=2))
+        return 1
+    print(json.dumps(res, ensure_ascii=False, indent=2))
+    return 0 if res.get("ok") else 1
+
+
+def cmd_daouoffice_worklogs(
+    period: str = "today",
+    reference_date: str | None = None,
+    start_date: str | None = None,
+    end_date: str | None = None,
+    member_names: list[str] | None = None,
+    include_details: bool | None = None,
+) -> int:
+    """Query DX-part team worklogs for today, week, month, or custom range."""
+    try:
+        res = DaouOfficeWorklogService(load_config()).get_team_worklogs(
+            period=period,
+            reference_date=reference_date,
+            start_date=start_date,
+            end_date=end_date,
+            member_names=member_names,
+            include_details=include_details,
+        )
+    except (FileNotFoundError, ValueError, DaouOfficeWorklogError, RuntimeError) as exc:
+        print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False, indent=2))
+        return 1
+    print(json.dumps(res, ensure_ascii=False, indent=2))
+    return 0 if res.get("ok") else 1
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -242,6 +345,47 @@ def build_parser() -> argparse.ArgumentParser:
         help="텔레그램 OTP 입력 대기 시간(초)",
     )
 
+    p_daou_sync = sub.add_parser(
+        "daouoffice-sync-catalog",
+        help="115. DX파트 업무구분·팀원·담당자 로컬 캐시 동기화",
+    )
+    p_daou_sync.add_argument(
+        "--pages",
+        type=int,
+        default=3,
+        help="유관 부서 담당자 수집을 위해 스캔할 협업 이력 페이지 수",
+    )
+
+    p_daou_cat = sub.add_parser(
+        "daouoffice-catalog",
+        help="로컬에 캐시된 업무구분·팀원·담당자 정보 조회",
+    )
+    p_daou_cat.add_argument(
+        "--section",
+        choices=["summary", "categories", "team_members", "contacts", "departments"],
+        default="summary",
+        help="조회할 섹션",
+    )
+    p_daou_cat.add_argument("--query", default=None, help="담당자/부서 검색어")
+
+    p_daou_wl = sub.add_parser(
+        "daouoffice-worklogs",
+        help="DX파트 팀원 일간·주간·월간 업무 이력 조회",
+    )
+    p_daou_wl.add_argument(
+        "--period",
+        choices=["today", "yesterday", "week", "last_week", "month", "last_month", "custom"],
+        default="today",
+        help="조회 기간",
+    )
+    p_daou_wl.add_argument("--date", default=None, help="기준 날짜 (YYYY-MM-DD)")
+    p_daou_wl.add_argument("--start", default=None, help="custom 시작일 (YYYY-MM-DD)")
+    p_daou_wl.add_argument("--end", default=None, help="custom 종료일 (YYYY-MM-DD)")
+    p_daou_wl.add_argument("--members", nargs="+", default=None, help="조회할 팀원 이름 목록")
+    detail_grp = p_daou_wl.add_mutually_exclusive_group()
+    detail_grp.add_argument("--details", action="store_true", help="본문(업무내용)까지 상세 조회")
+    detail_grp.add_argument("--no-details", action="store_true", help="목록 요약만 조회")
+
     return parser
 
 
@@ -273,6 +417,20 @@ def main(argv: list[str] | None = None) -> int:
             force_relogin=args.force,
             headless=not args.headed,
             otp_timeout=args.otp_timeout,
+        )
+    if args.command == "daouoffice-sync-catalog":
+        return cmd_daouoffice_sync_catalog(pages=args.pages)
+    if args.command == "daouoffice-catalog":
+        return cmd_daouoffice_catalog(section=args.section, query=args.query)
+    if args.command == "daouoffice-worklogs":
+        include_details = True if args.details else (False if args.no_details else None)
+        return cmd_daouoffice_worklogs(
+            period=args.period,
+            reference_date=args.date,
+            start_date=args.start,
+            end_date=args.end,
+            member_names=args.members,
+            include_details=include_details,
         )
     return 1
 

@@ -13,7 +13,12 @@ if str(PROJECT_ROOT) not in sys.path:
 
 from mcp.server.mcpserver import MCPServer  # noqa: E402
 
-from src.apps.daouoffice import DaouOfficeAuthError, DaouOfficeAuthService  # noqa: E402
+from src.apps.daouoffice import (  # noqa: E402
+    DaouOfficeAuthError,
+    DaouOfficeAuthService,
+    DaouOfficeWorklogError,
+    DaouOfficeWorklogService,
+)
 from src.core.config import load_config  # noqa: E402
 from src.core.telegram import TelegramApiError, TelegramService  # noqa: E402
 from src.core.vault import GcpVaultService  # noqa: E402
@@ -121,6 +126,53 @@ def daouoffice_login(
         DaouOfficeAuthError,
         RuntimeError,
     ) as exc:
+        return {"ok": False, "error": str(exc)}
+
+
+@mcp.tool()
+def daouoffice_sync_catalog(collab_scan_pages: int = 3) -> dict[str, Any]:
+    """Sync DaouOffice DX-part categories, team members, and collaborator contacts to local cache."""
+    try:
+        service = DaouOfficeWorklogService(load_config())
+        return service.sync_catalog(collab_scan_pages=collab_scan_pages)
+    except (FileNotFoundError, ValueError, DaouOfficeWorklogError, RuntimeError) as exc:
+        return {"ok": False, "error": str(exc)}
+
+
+@mcp.tool()
+def daouoffice_get_catalog(
+    section: str = "summary",
+    query: str | None = None,
+) -> dict[str, Any]:
+    """Read cached DaouOffice worklog categories, DX-part members, or collaborator contacts."""
+    try:
+        service = DaouOfficeWorklogService(load_config())
+        return service.get_catalog_info(section=section, query=query)
+    except (FileNotFoundError, ValueError, DaouOfficeWorklogError, RuntimeError) as exc:
+        return {"ok": False, "error": str(exc)}
+
+
+@mcp.tool()
+def daouoffice_get_team_worklogs(
+    period: str = "today",
+    reference_date: str | None = None,
+    start_date: str | None = None,
+    end_date: str | None = None,
+    member_names: list[str] | None = None,
+    include_details: bool | None = None,
+) -> dict[str, Any]:
+    """Query and summarize DX-part team worklogs for today, week, month, or custom date range."""
+    try:
+        service = DaouOfficeWorklogService(load_config())
+        return service.get_team_worklogs(
+            period=period,
+            reference_date=reference_date,
+            start_date=start_date,
+            end_date=end_date,
+            member_names=member_names,
+            include_details=include_details,
+        )
+    except (FileNotFoundError, ValueError, DaouOfficeWorklogError, RuntimeError) as exc:
         return {"ok": False, "error": str(exc)}
 
 

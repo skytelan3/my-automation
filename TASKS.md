@@ -97,12 +97,15 @@
 
 ---
 
-## 4단계: 다우오피스 업무 이력 자동 작성 (`src/apps/daouoffice/worklog.py`)
+## 4단계: 다우오피스 업무 이력 자동화 (`src/apps/daouoffice/catalog.py`, `worklog.py`)
 
-- [ ] 로그인된 세션으로 다우오피스 업무 이력 메뉴/화면 구조 및 필수 입력 필드 파악
-- [ ] 입력 데이터 원본 포맷 확정 (CSV / 엑셀 / Antigravity 채팅 지시 등)
-- [ ] `src/apps/daouoffice/worklog.py` 구현:
+- [x] 로그인된 세션으로 `115. 연구개발기획실 DX파트 업무이력관리` 화면/API 구조 및 필수 입력 필드 파악
+- [x] 로컬 기준 정보 캐시(`C:\Users\skyte\AppData\Local\my_automation\state\daouoffice\worklog_catalog.json`) 동기화 구현 (`daouoffice_sync_catalog`, `daouoffice_get_catalog`)
+- [x] 팀원 일간·주간·월간 업무 이력 조회 및 집계 구현 (`daouoffice_get_team_worklogs`) 및 실연동 검증
+- [ ] 입력 데이터 원본 포맷 확정 (자연어 채팅 지시 / 일간 `[계획]` 보고 초안 등)
+- [ ] `src/apps/daouoffice/worklog.py` 등록 기능 구현:
   - 초안 입력 및 미리보기(Dry-run) 생성
+  - `[계획]` 일간 보고 시 본문 `[예정 업무]` + 하단 `명일 업무 진행 계획` 표(`전하늘` 담당 업무만) 반영
   - 최종 저장 전 `core.telegram.request_approval()`로 요약 전송 및 `[승인]` 시에만 저장 실행
 - [ ] MCP 도구(`daouoffice_draft_worklog`, `daouoffice_submit_worklog`) 등록 및 end-to-end 검증
 
