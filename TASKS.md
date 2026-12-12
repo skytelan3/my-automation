@@ -16,18 +16,18 @@
 
 > 현재 `git config --global user.name`과 `user.email`이 비어 있으므로 최초 커밋 전에 먼저 설정해 주세요.
 
-- [ ] **Git 사용자 정보 설정** *(최초 1회)*
+- [x] **Git 사용자 정보 설정** *(최초 1회)*
   ```powershell
   git config --global user.name "skytelan3"
   git config --global user.email "본인_GitHub_이메일"
   ```
-- [ ] **커밋 대상 점검 (비밀 키·캐시 미포함 확인)**
+- [x] **커밋 대상 점검 (비밀 키·캐시 미포함 확인)**
   ```powershell
   Set-Location 'C:\Users\skyte\github\my-automation'
   git status
   ```
   - `gcp-sa-key.json`, `*.env`, `.venv/` 등이 목록에 없는지 확인하세요.
-- [ ] **최초 커밋 & GitHub 푸시**
+- [x] **최초 커밋 & GitHub 푸시**
   ```powershell
   git add .
   git commit -m "chore: initialize my-automation MCP hub and GCP Vault service"
@@ -38,10 +38,10 @@
   > git pull --rebase origin main
   > git push -u origin main
   > ```
-- [ ] **Antigravity 워크스페이스 열기 & MCP 새로고침**
+- [x] **Antigravity 워크스페이스 열기 & MCP 새로고침**
   - Antigravity IDE에서 `C:\Users\skyte\github\my-automation` 폴더를 워크스페이스로 엽니다.
   - **Additional Options (`...`) > MCP Servers** 에서 `my-automation`을 새로고침(Refresh)합니다.
-- [ ] **이전 `daouoffice_mcp` 잔여 폴더 삭제** *(선택 — 잠금 해제 후)*
+- [x] **이전 `daouoffice_mcp` 잔여 폴더 삭제** *(선택 — 잠금 해제 후)*
   - MCP 새로고침 후 이전 `daouoffice-automation` 프로세스 잠금이 풀리면 삭제할 수 있습니다.
   ```powershell
   Remove-Item -LiteralPath "$env:LOCALAPPDATA\daouoffice_mcp" -Recurse -Force
@@ -51,15 +51,15 @@
 
 ## 1단계 마무리: GCP Secret Manager 실연동 검증
 
-- [ ] Google Cloud Console → 프로젝트 **`gen-lang-client-0110924032`** → **Secret Manager API** 활성화
-- [ ] IAM 및 관리자 → 서비스 계정 **`my-automation-vault`** 생성 + 역할 **`Secret Manager Secret Accessor`** 부여
-- [ ] 서비스 계정 JSON 키 다운로드 후 아래 경로에 저장 (저장소 외부!):
+- [x] Google Cloud Console → 프로젝트 **`gen-lang-client-0110924032`** → **Secret Manager API** 활성화
+- [x] IAM 및 관리자 → 서비스 계정 **`my-automation-vault`** 생성 + 역할 **`Secret Manager Secret Accessor`** 부여
+- [x] 서비스 계정 JSON 키 다운로드 후 아래 경로에 저장 (저장소 외부!):
   - `C:\Users\skyte\AppData\Local\my_automation\gcp-sa-key.json`
-- [ ] Secret Manager에 **`daouoffice-credentials`** 시크릿 등록:
+- [x] Secret Manager에 **`daouoffice-credentials`** 시크릿 등록:
   ```json
   {"username": "본인_다우오피스_ID", "password": "본인_비밀번호"}
   ```
-- [ ] CLI & Antigravity MCP 도구로 실연동 확인:
+- [x] CLI & Antigravity MCP 도구로 실연동 확인:
   ```powershell
   Set-Location 'C:\Users\skyte\github\my-automation'
   & "$env:LOCALAPPDATA\my_automation\.venv\Scripts\python.exe" cli.py check-vault
