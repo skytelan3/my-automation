@@ -8,6 +8,7 @@ import getpass
 import json
 import sys
 
+from src.apps.daouoffice import DaouOfficeAuthError, DaouOfficeAuthService
 from src.core.config import load_config
 from src.core.telegram import TelegramApiError, TelegramService, discover_chat_ids
 from src.core.vault import GcpVaultService
@@ -129,6 +130,44 @@ def cmd_telegram_approval(summary: str, timeout: int) -> int:
     return 0 if result.ok else 1
 
 
+def cmd_daouoffice_status(check_live: bool = True) -> int:
+    """Check saved DaouOffice session state."""
+    try:
+        status = DaouOfficeAuthService(load_config()).check_session_status(
+            check_live=check_live
+        )
+    except (FileNotFoundError, ValueError, DaouOfficeAuthError, RuntimeError) as exc:
+        print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False, indent=2))
+        return 1
+    print(json.dumps(status.to_dict(), ensure_ascii=False, indent=2))
+    return 0 if status.ok else 1
+
+
+def cmd_daouoffice_login(
+    force_relogin: bool = False,
+    headless: bool = True,
+    otp_timeout: int = 120,
+) -> int:
+    """Run DaouOffice login (session reuse or Vault credentials + Telegram OTP)."""
+    try:
+        result = DaouOfficeAuthService(load_config()).login(
+            force_relogin=force_relogin,
+            otp_timeout_seconds=otp_timeout,
+            headless=headless,
+        )
+    except (
+        FileNotFoundError,
+        ValueError,
+        TelegramApiError,
+        DaouOfficeAuthError,
+        RuntimeError,
+    ) as exc:
+        print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False, indent=2))
+        return 1
+    print(json.dumps(result.to_dict(), ensure_ascii=False, indent=2))
+    return 0 if result.ok else 1
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="my-automation MCP 로컬 점검 도구")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -174,6 +213,35 @@ def build_parser() -> argparse.ArgumentParser:
     p_tg_app.add_argument("summary", help="승인 요청 요약 메시지")
     p_tg_app.add_argument("--timeout", type=int, default=300, help="대기 시간(초)")
 
+    p_daou_status = sub.add_parser(
+        "daouoffice-status", help="저장된 다우오피스 세션 상태 확인"
+    )
+    p_daou_status.add_argument(
+        "--offline",
+        action="store_true",
+        help="브라우저 접속 없이 로컬 storage_state.json 파일 존재 여부만 확인",
+    )
+
+    p_daou_login = sub.add_parser(
+        "daouoffice-login", help="다우오피스 로그인 및 세션 저장 테스트"
+    )
+    p_daou_login.add_argument(
+        "--force",
+        action="store_true",
+        help="저장된 세션을 건너뛰고 ID/PW(+OTP) 재로그인 수행",
+    )
+    p_daou_login.add_argument(
+        "--headed",
+        action="store_true",
+        help="브라우저 창을 띄워서 로그인 과정 확인",
+    )
+    p_daou_login.add_argument(
+        "--otp-timeout",
+        type=int,
+        default=120,
+        help="텔레그램 OTP 입력 대기 시간(초)",
+    )
+
     return parser
 
 
@@ -198,6 +266,14 @@ def main(argv: list[str] | None = None) -> int:
         )
     if args.command == "telegram-approval":
         return cmd_telegram_approval(args.summary, args.timeout)
+    if args.command == "daouoffice-status":
+        return cmd_daouoffice_status(check_live=not args.offline)
+    if args.command == "daouoffice-login":
+        return cmd_daouoffice_login(
+            force_relogin=args.force,
+            headless=not args.headed,
+            otp_timeout=args.otp_timeout,
+        )
     return 1
 
 

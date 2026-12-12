@@ -13,6 +13,7 @@ if str(PROJECT_ROOT) not in sys.path:
 
 from mcp.server.mcpserver import MCPServer  # noqa: E402
 
+from src.apps.daouoffice import DaouOfficeAuthError, DaouOfficeAuthService  # noqa: E402
 from src.core.config import load_config  # noqa: E402
 from src.core.telegram import TelegramApiError, TelegramService  # noqa: E402
 from src.core.vault import GcpVaultService  # noqa: E402
@@ -85,6 +86,41 @@ def telegram_request_approval(
         )
         return result.to_dict()
     except (FileNotFoundError, ValueError, TelegramApiError) as exc:
+        return {"ok": False, "error": str(exc)}
+
+
+@mcp.tool()
+def daouoffice_session_status(check_live: bool = True) -> dict[str, Any]:
+    """Check whether a saved DaouOffice session exists and is currently authenticated."""
+    try:
+        service = DaouOfficeAuthService(load_config())
+        return service.check_session_status(check_live=check_live).to_dict()
+    except (FileNotFoundError, ValueError, DaouOfficeAuthError, RuntimeError) as exc:
+        return {"ok": False, "error": str(exc)}
+
+
+@mcp.tool()
+def daouoffice_login(
+    force_relogin: bool = False,
+    otp_timeout_seconds: int = 120,
+    headless: bool = True,
+) -> dict[str, Any]:
+    """Ensure DaouOffice login using saved cookies or Vault credentials + Telegram OTP."""
+    try:
+        service = DaouOfficeAuthService(load_config())
+        result = service.login(
+            force_relogin=force_relogin,
+            otp_timeout_seconds=otp_timeout_seconds,
+            headless=headless,
+        )
+        return result.to_dict()
+    except (
+        FileNotFoundError,
+        ValueError,
+        TelegramApiError,
+        DaouOfficeAuthError,
+        RuntimeError,
+    ) as exc:
         return {"ok": False, "error": str(exc)}
 
 

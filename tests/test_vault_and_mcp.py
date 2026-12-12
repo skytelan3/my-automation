@@ -18,6 +18,8 @@ from src.core.vault import (
     mask_identifier,
 )
 from src.mcp_server import (
+    daouoffice_login,
+    daouoffice_session_status,
     mcp,
     telegram_ask_otp,
     telegram_request_approval,
@@ -213,6 +215,8 @@ def test_mcp_server_registers_and_runs_vault_health_check(
     assert "telegram_send_message" in tool_names
     assert "telegram_ask_otp" in tool_names
     assert "telegram_request_approval" in tool_names
+    assert "daouoffice_session_status" in tool_names
+    assert "daouoffice_login" in tool_names
 
     result = vault_health_check()
     assert result["ok"] is False
@@ -230,3 +234,12 @@ def test_mcp_server_registers_and_runs_vault_health_check(
     tg_app = telegram_request_approval("approve?")
     assert tg_app["ok"] is False
     assert "error" in tg_app
+
+    daou_status = daouoffice_session_status(check_live=False)
+    assert daou_status["ok"] is True
+    assert daou_status["state_file_exists"] is False
+    assert daou_status["authenticated"] is False
+
+    daou_login = daouoffice_login()
+    assert daou_login["ok"] is False
+    assert "error" in daou_login
