@@ -17,7 +17,13 @@ from src.core.vault import (
     TelegramConfig,
     mask_identifier,
 )
-from src.mcp_server import mcp, vault_health_check
+from src.mcp_server import (
+    mcp,
+    telegram_ask_otp,
+    telegram_request_approval,
+    telegram_send_message,
+    vault_health_check,
+)
 
 
 @dataclass
@@ -204,8 +210,23 @@ def test_mcp_server_registers_and_runs_vault_health_check(
     tools = asyncio.run(mcp.list_tools())
     tool_names = [t.name for t in tools]
     assert "vault_health_check" in tool_names
+    assert "telegram_send_message" in tool_names
+    assert "telegram_ask_otp" in tool_names
+    assert "telegram_request_approval" in tool_names
 
     result = vault_health_check()
     assert result["ok"] is False
     assert result["credentials_file_exists"] is False
     assert result["project_id"] == "gen-lang-client-0110924032"
+
+    tg_send = telegram_send_message("ping")
+    assert tg_send["ok"] is False
+    assert "error" in tg_send
+
+    tg_otp = telegram_ask_otp()
+    assert tg_otp["ok"] is False
+    assert "error" in tg_otp
+
+    tg_app = telegram_request_approval("approve?")
+    assert tg_app["ok"] is False
+    assert "error" in tg_app

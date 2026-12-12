@@ -76,7 +76,7 @@
   ```json
   {"bot_token": "123456:ABC...", "allowed_chat_id": 123456789}
   ```
-- [ ] `src/core/telegram.py` 구현:
+- [x] `src/core/telegram.py` 구현:
   - `send_message`: 상태·완료 알림 발송
   - `ask_otp`: OTP 입력 요청 발송 후 본인 `allowed_chat_id` 응답만 long-polling으로 수신 (타임아웃·타인 메시지 무시)
   - `request_approval`: 요약 메시지 + `[승인]` / `[거절]` 인라인 버튼 발송 후 콜백 응답 수신

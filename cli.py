@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import getpass
 import json
 import sys
 
 from src.core.config import load_config
+from src.core.telegram import TelegramApiError, TelegramService, discover_chat_ids
 from src.core.vault import GcpVaultService
 from src.mcp_server import mcp
 
@@ -61,6 +63,66 @@ def cmd_mcp_info() -> int:
     return 0
 
 
+def cmd_telegram_find_chat_id() -> int:
+    """Prompt for bot token securely and print recent chat IDs."""
+    token = getpass.getpass("Telegram Bot Token (입력 내용은 화면에 표시되지 않습니다): ").strip()
+    if not token:
+        print(json.dumps({"ok": False, "error": "봇 토큰이 비어 있습니다."}, ensure_ascii=False, indent=2))
+        return 1
+    try:
+        info = discover_chat_ids(token)
+    except (ValueError, TelegramApiError) as exc:
+        print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False, indent=2))
+        return 1
+
+    print(json.dumps({"ok": True, **info}, ensure_ascii=False, indent=2))
+    if not info["chats"]:
+        print(
+            "\n[안내] 최근 대화 기록이 없습니다. 텔레그램에서 해당 봇에게 '/start' 메시지를 먼저 보낸 뒤 다시 실행해 주세요."
+        )
+    return 0
+
+
+def cmd_telegram_send(text: str) -> int:
+    """Send a test message using telegram-bot-config from GCP Secret Manager."""
+    try:
+        result = TelegramService.from_vault(load_config()).send_message(text)
+    except (FileNotFoundError, ValueError, TelegramApiError) as exc:
+        print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False, indent=2))
+        return 1
+    print(json.dumps(result.to_dict(), ensure_ascii=False, indent=2))
+    return 0
+
+
+def cmd_telegram_ask_otp(prompt: str, timeout: int, digits: int | None) -> int:
+    """Request an OTP via Telegram and print masked confirmation metadata."""
+    try:
+        result = TelegramService.from_vault(load_config()).ask_otp(
+            prompt=prompt,
+            timeout_seconds=timeout,
+            digits=digits,
+        )
+    except (FileNotFoundError, ValueError, TelegramApiError) as exc:
+        print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False, indent=2))
+        return 1
+    print(json.dumps(result.to_safe_dict(), ensure_ascii=False, indent=2))
+    return 0 if result.ok else 1
+
+
+def cmd_telegram_approval(summary: str, timeout: int) -> int:
+    """Send an approval button prompt via Telegram and wait for user decision."""
+    try:
+        result = TelegramService.from_vault(load_config()).request_approval(
+            summary=summary,
+            timeout_seconds=timeout,
+        )
+    except (FileNotFoundError, ValueError, TelegramApiError) as exc:
+        print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False, indent=2))
+        return 1
+    print(json.dumps(result.to_dict(), ensure_ascii=False, indent=2))
+    return 0 if result.ok else 1
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="my-automation MCP 로컬 점검 도구")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -74,6 +136,33 @@ def build_parser() -> argparse.ArgumentParser:
     )
 
     sub.add_parser("mcp-info", help="MCP 서버 이름, 등록된 도구 목록 및 런타임 경로 확인")
+
+    sub.add_parser(
+        "telegram-find-chat-id",
+        help="봇 토큰을 안전하게 입력받아 본인 Telegram chat_id 조회",
+    )
+
+    p_tg_send = sub.add_parser("telegram-send", help="Telegram 알림 메시지 발송 테스트")
+    p_tg_send.add_argument("text", help="발송할 메시지 내용")
+
+    p_tg_otp = sub.add_parser("telegram-ask-otp", help="Telegram OTP 입력 요청 테스트")
+    p_tg_otp.add_argument(
+        "--prompt",
+        default="🔐 OTP 인증 코드를 입력해 주세요.",
+        help="사용자에게 보낼 OTP 요청 문구",
+    )
+    p_tg_otp.add_argument("--timeout", type=int, default=120, help="대기 시간(초)")
+    p_tg_otp.add_argument(
+        "--digits",
+        type=int,
+        default=6,
+        help="요구할 숫자 자릿수 (0 이하 지정 시 자유 형식)",
+    )
+
+    p_tg_app = sub.add_parser("telegram-approval", help="Telegram [승인/거절] 인라인 버튼 테스트")
+    p_tg_app.add_argument("summary", help="승인 요청 요약 메시지")
+    p_tg_app.add_argument("--timeout", type=int, default=300, help="대기 시간(초)")
+
     return parser
 
 
@@ -84,6 +173,15 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_check_vault(secret_names=args.secrets)
     if args.command == "mcp-info":
         return cmd_mcp_info()
+    if args.command == "telegram-find-chat-id":
+        return cmd_telegram_find_chat_id()
+    if args.command == "telegram-send":
+        return cmd_telegram_send(args.text)
+    if args.command == "telegram-ask-otp":
+        digits = args.digits if args.digits > 0 else None
+        return cmd_telegram_ask_otp(args.prompt, args.timeout, digits)
+    if args.command == "telegram-approval":
+        return cmd_telegram_approval(args.summary, args.timeout)
     return 1
 
 

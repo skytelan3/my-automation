@@ -14,6 +14,7 @@ if str(PROJECT_ROOT) not in sys.path:
 from mcp.server.mcpserver import MCPServer  # noqa: E402
 
 from src.core.config import load_config  # noqa: E402
+from src.core.telegram import TelegramApiError, TelegramService  # noqa: E402
 from src.core.vault import GcpVaultService  # noqa: E402
 
 # MCP stdio reserves stdout exclusively for JSON-RPC frames; log to stderr only.
@@ -33,6 +34,56 @@ def vault_health_check(secret_names: list[str] | None = None) -> dict[str, Any]:
     cfg = load_config()
     result = GcpVaultService(cfg).health_check(secret_names=secret_names)
     return result.to_dict()
+
+
+@mcp.tool()
+def telegram_send_message(text: str) -> dict[str, Any]:
+    """Send a notification message to the configured allowed Telegram chat."""
+    try:
+        service = TelegramService.from_vault(load_config())
+        return service.send_message(text).to_dict()
+    except (FileNotFoundError, ValueError, TelegramApiError) as exc:
+        return {"ok": False, "error": str(exc)}
+
+
+@mcp.tool()
+def telegram_ask_otp(
+    prompt: str = "🔐 OTP 인증 코드를 입력해 주세요.",
+    timeout_seconds: int = 120,
+    digits: int | None = 6,
+) -> dict[str, Any]:
+    """Request an OTP code via Telegram and return only masked confirmation metadata."""
+    try:
+        service = TelegramService.from_vault(load_config())
+        result = service.ask_otp(
+            prompt=prompt,
+            timeout_seconds=timeout_seconds,
+            digits=digits,
+        )
+        return result.to_safe_dict()
+    except (FileNotFoundError, ValueError, TelegramApiError) as exc:
+        return {"ok": False, "error": str(exc)}
+
+
+@mcp.tool()
+def telegram_request_approval(
+    summary: str,
+    timeout_seconds: int = 300,
+    approve_label: str = "✅ 승인",
+    reject_label: str = "❌ 거절",
+) -> dict[str, Any]:
+    """Send an approval summary with inline Approve/Reject buttons and wait for user decision."""
+    try:
+        service = TelegramService.from_vault(load_config())
+        result = service.request_approval(
+            summary=summary,
+            timeout_seconds=timeout_seconds,
+            approve_label=approve_label,
+            reject_label=reject_label,
+        )
+        return result.to_dict()
+    except (FileNotFoundError, ValueError, TelegramApiError) as exc:
+        return {"ok": False, "error": str(exc)}
 
 
 if __name__ == "__main__":
