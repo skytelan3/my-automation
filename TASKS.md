@@ -70,9 +70,9 @@
 
 ## 2단계: Telegram 봇 양방향 통신 (`src/core/telegram.py`)
 
-- [ ] 텔레그램 `@BotFather`에서 새 봇 생성 및 토큰 발급
-- [ ] 본인 텔레그램 계정으로 봇에게 첫 메시지(`/start`) 전송 후 본인 `chat_id` 확인
-- [ ] GCP Secret Manager에 **`telegram-bot-config`** 시크릿 등록:
+- [x] 텔레그램 `@BotFather`에서 새 봇 생성 및 토큰 발급
+- [x] 본인 텔레그램 계정으로 봇에게 첫 메시지(`/start`) 전송 후 본인 `chat_id` 확인
+- [x] GCP Secret Manager에 **`telegram-bot-config`** 시크릿 등록:
   ```json
   {"bot_token": "123456:ABC...", "allowed_chat_id": 123456789}
   ```
@@ -80,7 +80,7 @@
   - `send_message`: 상태·완료 알림 발송
   - `ask_otp`: OTP 입력 요청 발송 후 본인 `allowed_chat_id` 응답만 long-polling으로 수신 (타임아웃·타인 메시지 무시)
   - `request_approval`: 요약 메시지 + `[승인]` / `[거절]` 인라인 버튼 발송 후 콜백 응답 수신
-- [ ] MCP 도구(`telegram_send_message`, `telegram_ask_otp`, `telegram_request_approval`) 연결 및 실기기 테스트
+- [x] MCP 도구(`telegram_send_message`, `telegram_ask_otp`, `telegram_request_approval`) 연결 및 실기기 테스트
 
 ---
 
