@@ -6,6 +6,7 @@ import argparse
 import asyncio
 import getpass
 import json
+import logging
 from pathlib import Path
 import sys
 
@@ -17,6 +18,7 @@ from src.apps.daouoffice import (
 )
 from src.core.config import load_config
 from src.core.telegram import TelegramApiError, TelegramService, discover_chat_ids
+from src.core.telegram_bridge import AgyCliBackend, TelegramBridge
 from src.core.vault import GcpVaultService
 from src.mcp_server import mcp
 
@@ -478,7 +480,72 @@ def build_parser() -> argparse.ArgumentParser:
     p_daou_submit.add_argument("draft_id", help="daouoffice-draft가 발급한 초안 ID")
     p_daou_submit.add_argument("--timeout", type=int, default=300, help="텔레그램 승인 대기 시간(초)")
 
+    p_tg_bridge = sub.add_parser(
+        "telegram-bridge",
+        help="텔레그램 양방향 브리지 데몬 실행 (메시지 수신 -> Antigravity CLI -> 진행/결과 응답)",
+    )
+    p_tg_bridge.add_argument(
+        "--mode",
+        choices=["auto", "accept-edits", "plan"],
+        default="auto",
+        help="Antigravity CLI 실행 모드 (기본: auto)",
+    )
+    p_tg_bridge.add_argument(
+        "--model",
+        default=None,
+        help="사용할 모델 지정 (미지정 시 CLI 기본값)",
+    )
+    p_tg_bridge.add_argument(
+        "--poll-timeout",
+        type=int,
+        default=20,
+        help="Telegram getUpdates long-polling 대기 시간(초)",
+    )
+    p_tg_bridge.add_argument(
+        "--task-timeout",
+        type=int,
+        default=600,
+        help="단일 요청 최대 실행 시간(초)",
+    )
+
     return parser
+
+
+def cmd_telegram_bridge(
+    mode: str = "auto",
+    model: str | None = None,
+    poll_timeout: int = 20,
+    task_timeout: int = 600,
+) -> int:
+    """Start the Telegram <-> Antigravity CLI bidirectional bridge daemon."""
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+    )
+    cfg = load_config()
+    telegram = TelegramService.from_vault(cfg)
+    backend = AgyCliBackend(
+        project_dir=cfg.project_dir,
+        mode=mode,
+        model=model,
+        timeout_seconds=task_timeout,
+    )
+    exe = backend._resolve_executable()
+    print(
+        f"[my-automation] Telegram 브리지를 시작합니다.\n"
+        f"  - workspace : {cfg.project_dir}\n"
+        f"  - agy cli   : {exe} (mode={mode})\n"
+        f"  - broker    : {cfg.app_state_dir('telegram_broker')}\n"
+        "종료하려면 Ctrl+C 를 누르세요."
+    )
+    bridge = TelegramBridge(
+        cfg=cfg,
+        telegram=telegram,
+        backend=backend,
+        poll_timeout=poll_timeout,
+    )
+    bridge.run_forever()
+    return 0
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -528,6 +595,13 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_daouoffice_draft(json_str=args.json_str, json_file=args.json_file)
     if args.command == "daouoffice-submit":
         return cmd_daouoffice_submit(draft_id=args.draft_id, timeout=args.timeout)
+    if args.command == "telegram-bridge":
+        return cmd_telegram_bridge(
+            mode=args.mode,
+            model=args.model,
+            poll_timeout=args.poll_timeout,
+            task_timeout=args.task_timeout,
+        )
     return 1
 
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+from pathlib import Path
 import re
 import time
 import uuid
@@ -12,11 +13,38 @@ from typing import Any, Callable
 import requests
 
 from src.core.config import AppConfig, load_config
+from src.core.telegram_broker import TelegramBroker
 from src.core.vault import GcpVaultService, TelegramConfig
 
 TELEGRAM_API_BASE = "https://api.telegram.org"
 
 logger = logging.getLogger(__name__)
+
+
+def split_telegram_text(text: str, max_len: int = 3900) -> list[str]:
+    """Split long Telegram text along newline boundaries within max_len."""
+    cleaned = text.strip()
+    if not cleaned:
+        return []
+    if len(cleaned) <= max_len:
+        return [cleaned]
+
+    chunks: list[str] = []
+    remaining = cleaned
+    while remaining:
+        if len(remaining) <= max_len:
+            chunks.append(remaining)
+            break
+        split_at = remaining.rfind("\n", 0, max_len + 1)
+        if split_at <= max_len // 3:
+            split_at = remaining.rfind(" ", 0, max_len + 1)
+        if split_at <= 0:
+            split_at = max_len
+        chunk = remaining[:split_at].rstrip()
+        if chunk:
+            chunks.append(chunk)
+        remaining = remaining[split_at:].lstrip("\n ")
+    return chunks
 
 
 class TelegramApiError(RuntimeError):
@@ -212,6 +240,8 @@ class TelegramService:
         api_base: str = TELEGRAM_API_BASE,
         clock: Callable[[], float] = time.monotonic,
         request_id_factory: Callable[[], str] | None = None,
+        broker_dir: Path | None = None,
+        sleep_fn: Callable[[float], None] = time.sleep,
     ) -> None:
         self._config = config
         self._session = session or requests.Session()
@@ -219,6 +249,8 @@ class TelegramService:
         self._clock = clock
         self._request_id_factory = request_id_factory or (lambda: uuid.uuid4().hex[:12])
         self._next_offset: int = 0
+        self._broker = TelegramBroker(broker_dir) if broker_dir is not None else None
+        self._sleep_fn = sleep_fn
 
     @classmethod
     def from_vault(
@@ -231,6 +263,8 @@ class TelegramService:
         resolved_cfg = cfg or load_config()
         resolved_vault = vault or GcpVaultService(resolved_cfg)
         tg_config = resolved_vault.get_telegram_config()
+        if "broker_dir" not in kwargs:
+            kwargs["broker_dir"] = resolved_cfg.app_state_dir("telegram_broker")
         return cls(tg_config, **kwargs)
 
     def _api_call(
@@ -349,6 +383,136 @@ class TelegramService:
             message_id=message_id,
         )
 
+    def send_long_message(self, text: str) -> list[TelegramSendResult]:
+        """Send potentially long text split safely within Telegram message length limits."""
+        chunks = split_telegram_text(text)
+        if not chunks:
+            raise ValueError("Message text must not be empty.")
+        return [self.send_message(chunk) for chunk in chunks]
+
+    def edit_message_text(self, message_id: int | None, text: str) -> bool:
+        """Best-effort update of an existing bot message (used for live progress)."""
+        if message_id is None or not text or not text.strip():
+            return False
+        try:
+            self._api_call(
+                "editMessageText",
+                {
+                    "chat_id": self._config.allowed_chat_id,
+                    "message_id": message_id,
+                    "text": text[:4000],
+                },
+                timeout=10.0,
+            )
+            return True
+        except TelegramApiError as exc:
+            logger.debug("Best-effort editMessageText failed: %s", exc)
+            return False
+
+    def _ask_otp_via_broker(
+        self,
+        prompt: str,
+        timeout_seconds: int,
+        digits: int | None,
+        delete_user_message: bool,
+    ) -> OtpResult:
+        assert self._broker is not None
+        sent = self.send_message(prompt)
+        waiter_id = self._broker.create_waiter(
+            "otp",
+            timeout_seconds=timeout_seconds,
+            metadata={
+                "digits": digits,
+                "delete_user_message": delete_user_message,
+                "prompt_message_id": sent.message_id,
+            },
+        )
+        deadline = self._clock() + timeout_seconds
+        try:
+            while self._clock() < deadline:
+                resp = self._broker.consume_waiter_response(waiter_id)
+                if resp is not None:
+                    return OtpResult(
+                        ok=bool(resp.get("ok")),
+                        otp_code=resp.get("otp_code"),
+                        timed_out=bool(resp.get("timed_out", False)),
+                        cancelled=bool(resp.get("cancelled", False)),
+                        message_id=sent.message_id,
+                        user_message_deleted=bool(resp.get("user_message_deleted", False)),
+                        error=resp.get("error"),
+                    )
+                self._sleep_fn(0.25)
+        finally:
+            self._broker.cleanup_waiter(waiter_id)
+
+        self._best_effort_send(f"⏱️ OTP 입력 시간({timeout_seconds}초)이 초과되었습니다.")
+        return OtpResult(
+            ok=False,
+            timed_out=True,
+            message_id=sent.message_id,
+            error=f"OTP 입력 시간({timeout_seconds}초) 초과",
+        )
+
+    def _request_approval_via_broker(
+        self,
+        summary: str,
+        timeout_seconds: int,
+        approve_label: str,
+        reject_label: str,
+    ) -> ApprovalResult:
+        assert self._broker is not None
+        request_id = self._request_id_factory()
+        approve_data = f"approve:{request_id}"
+        reject_data = f"reject:{request_id}"
+        sent = self.send_message(
+            summary,
+            reply_markup={
+                "inline_keyboard": [
+                    [
+                        {"text": approve_label, "callback_data": approve_data},
+                        {"text": reject_label, "callback_data": reject_data},
+                    ]
+                ]
+            },
+        )
+        waiter_id = self._broker.create_waiter(
+            "approval",
+            timeout_seconds=timeout_seconds,
+            metadata={
+                "request_id": request_id,
+                "message_id": sent.message_id,
+            },
+        )
+        deadline = self._clock() + timeout_seconds
+        try:
+            while self._clock() < deadline:
+                resp = self._broker.consume_waiter_response(waiter_id)
+                if resp is not None:
+                    return ApprovalResult(
+                        ok=bool(resp.get("ok", True)),
+                        approved=bool(resp.get("approved")),
+                        decision=str(resp.get("decision") or ("approved" if resp.get("approved") else "rejected")),
+                        timed_out=bool(resp.get("timed_out", False)),
+                        request_id=request_id,
+                        message_id=sent.message_id,
+                        error=resp.get("error"),
+                    )
+                self._sleep_fn(0.25)
+        finally:
+            self._broker.cleanup_waiter(waiter_id)
+
+        self._best_effort_clear_keyboard(sent.message_id)
+        self._best_effort_send(f"⏱️ 승인 응답 시간({timeout_seconds}초)이 초과되었습니다.")
+        return ApprovalResult(
+            ok=False,
+            approved=False,
+            decision="timeout",
+            timed_out=True,
+            request_id=request_id,
+            message_id=sent.message_id,
+            error=f"승인 응답 시간({timeout_seconds}초) 초과",
+        )
+
     def ask_otp(
         self,
         prompt: str = "🔐 OTP 인증 코드를 입력해 주세요.",
@@ -356,11 +520,19 @@ class TelegramService:
         digits: int | None = 6,
         delete_user_message: bool = True,
     ) -> OtpResult:
-        """Prompt allowed_chat_id for an OTP code and wait via long-polling."""
+        """Prompt allowed_chat_id for an OTP code and wait via long-polling (or active broker)."""
         if not (1 <= timeout_seconds <= 600):
             raise ValueError("timeout_seconds must be between 1 and 600.")
         if digits is not None and not (4 <= digits <= 12):
             raise ValueError("digits must be None or between 4 and 12.")
+
+        if self._broker is not None and self._broker.is_bridge_active():
+            return self._ask_otp_via_broker(
+                prompt=prompt,
+                timeout_seconds=timeout_seconds,
+                digits=digits,
+                delete_user_message=delete_user_message,
+            )
 
         offset = self.flush_updates()
         sent = self.send_message(prompt)
@@ -491,6 +663,14 @@ class TelegramService:
             raise ValueError("summary must not be empty.")
         if not (1 <= timeout_seconds <= 1800):
             raise ValueError("timeout_seconds must be between 1 and 1800.")
+
+        if self._broker is not None and self._broker.is_bridge_active():
+            return self._request_approval_via_broker(
+                summary=summary,
+                timeout_seconds=timeout_seconds,
+                approve_label=approve_label,
+                reject_label=reject_label,
+            )
 
         request_id = self._request_id_factory()
         approve_data = f"approve:{request_id}"

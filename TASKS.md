@@ -111,7 +111,19 @@
 
 ---
 
-## 5단계: 향후 서비스 확장 (`src/apps/<service>/`)
+## 5단계: 텔레그램 앞단·뒷단 양방향 브리지 (`src/core/telegram_broker.py`, `telegram_bridge.py`)
 
-- [ ] 공통 `src/core/vault.py` + `src/core/telegram.py`를 그대로 재사용해 추가 서비스(예: Redmine, Jenkins, 사내 포털 등) 앱 모듈 추가
+- [x] `src/core/telegram_broker.py` 구현: 브리지 활성 시 `getUpdates` 409 충돌 없이 MCP 도구(`ask_otp`, `request_approval`)로 응답 중계
+- [x] `src/core/telegram_bridge.py` 구현:
+  - 텔레그램 메시지 수신 → `agy --output-format stream-json` 실행 → 중간 진행 상태 편집 및 최종 결과 분할 전송
+  - 내장 명령(`/help`, `/status`, `/sync`, `/new`, `/cancel`) 및 작업 대기열(Queue) 처리
+- [x] `AGENTS.md` 작업 지침 및 `cli.py telegram-bridge` 실행 명령 추가
+- [x] 단위 테스트 (`tests/test_telegram_bridge.py`) 구축 및 전체 `pytest` 통과
+- [ ] `cli.py telegram-bridge` 실기기 양방향 E2E 검증
+
+---
+
+## 6단계: 향후 서비스 확장 (`src/apps/<service>/`)
+
+- [ ] 공통 `src/core/vault.py` + `src/core/telegram.py` + `telegram_bridge.py`를 그대로 재사용해 추가 서비스(예: Redmine, Jenkins, 사내 포털 등) 앱 모듈 추가
 - [ ] 필요 시 `apps/<service>/` 모듈을 유지한 채 별도 MCP 진입점으로 분리 확장 가능
