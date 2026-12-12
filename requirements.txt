@@ -1,0 +1,4 @@
+mcp>=2.0.0
+google-cloud-secret-manager>=2.20.0
+python-dotenv>=1.0.1
+pytest>=8.0.0

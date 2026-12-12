@@ -1,0 +1,8 @@
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+*.env
+*sa-key*.json
+credentials*.json
+storage_state*.json

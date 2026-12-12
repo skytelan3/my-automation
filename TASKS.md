@@ -1,0 +1,113 @@
+# my-automation 작업 체크리스트 (TASKS)
+
+현재까지 완료된 내용과 이후 진행할 작업 목록입니다.
+
+---
+
+## ✅ 완료된 작업
+- [x] `core`(공통 Config·GCP Vault) + `apps/daouoffice`(서비스별 앱) 구조 설계 및 구현
+- [x] `MCPServer("my-automation")` Stdio 서버 (`vault_health_check`), `cli.py`, 단위 테스트(`pytest`) 구축
+- [x] 로컬 런타임 디렉터리 및 가상환경 분리 구성 (`C:\Users\skyte\AppData\Local\my_automation\.venv`)
+- [x] 로컬 GitHub 작업 폴더(`C:\Users\skyte\github\my-automation`) 이관 및 Google Drive 원본 제거
+
+---
+
+## 0단계: GitHub 최초 커밋 & 푸시 + Antigravity 워크스페이스 전환
+
+> 현재 `git config --global user.name`과 `user.email`이 비어 있으므로 최초 커밋 전에 먼저 설정해 주세요.
+
+- [ ] **Git 사용자 정보 설정** *(최초 1회)*
+  ```powershell
+  git config --global user.name "skytelan3"
+  git config --global user.email "본인_GitHub_이메일"
+  ```
+- [ ] **커밋 대상 점검 (비밀 키·캐시 미포함 확인)**
+  ```powershell
+  Set-Location 'C:\Users\skyte\github\my-automation'
+  git status
+  ```
+  - `gcp-sa-key.json`, `*.env`, `.venv/` 등이 목록에 없는지 확인하세요.
+- [ ] **최초 커밋 & GitHub 푸시**
+  ```powershell
+  git add .
+  git commit -m "chore: initialize my-automation MCP hub and GCP Vault service"
+  git push -u origin main
+  ```
+  > 💡 **참고**: 만약 GitHub 원격 저장소에 README 등 초기 커밋이 이미 들어가서 push가 거절된다면, 아래 명령으로 원격 변경을 먼저 반영한 뒤 푸시하세요.
+  > ```powershell
+  > git pull --rebase origin main
+  > git push -u origin main
+  > ```
+- [ ] **Antigravity 워크스페이스 열기 & MCP 새로고침**
+  - Antigravity IDE에서 `C:\Users\skyte\github\my-automation` 폴더를 워크스페이스로 엽니다.
+  - **Additional Options (`...`) > MCP Servers** 에서 `my-automation`을 새로고침(Refresh)합니다.
+- [ ] **이전 `daouoffice_mcp` 잔여 폴더 삭제** *(선택 — 잠금 해제 후)*
+  - MCP 새로고침 후 이전 `daouoffice-automation` 프로세스 잠금이 풀리면 삭제할 수 있습니다.
+  ```powershell
+  Remove-Item -LiteralPath "$env:LOCALAPPDATA\daouoffice_mcp" -Recurse -Force
+  ```
+
+---
+
+## 1단계 마무리: GCP Secret Manager 실연동 검증
+
+- [ ] Google Cloud Console → 프로젝트 **`gen-lang-client-0110924032`** → **Secret Manager API** 활성화
+- [ ] IAM 및 관리자 → 서비스 계정 **`my-automation-vault`** 생성 + 역할 **`Secret Manager Secret Accessor`** 부여
+- [ ] 서비스 계정 JSON 키 다운로드 후 아래 경로에 저장 (저장소 외부!):
+  - `C:\Users\skyte\AppData\Local\my_automation\gcp-sa-key.json`
+- [ ] Secret Manager에 **`daouoffice-credentials`** 시크릿 등록:
+  ```json
+  {"username": "본인_다우오피스_ID", "password": "본인_비밀번호"}
+  ```
+- [ ] CLI & Antigravity MCP 도구로 실연동 확인:
+  ```powershell
+  Set-Location 'C:\Users\skyte\github\my-automation'
+  & "$env:LOCALAPPDATA\my_automation\.venv\Scripts\python.exe" cli.py check-vault
+  ```
+  - Antigravity 채팅에서 `vault_health_check` 도구 호출 결과(`username_masked`만 표시되고 평문 미노출) 확인
+
+---
+
+## 2단계: Telegram 봇 양방향 통신 (`src/core/telegram.py`)
+
+- [ ] 텔레그램 `@BotFather`에서 새 봇 생성 및 토큰 발급
+- [ ] 본인 텔레그램 계정으로 봇에게 첫 메시지(`/start`) 전송 후 본인 `chat_id` 확인
+- [ ] GCP Secret Manager에 **`telegram-bot-config`** 시크릿 등록:
+  ```json
+  {"bot_token": "123456:ABC...", "allowed_chat_id": 123456789}
+  ```
+- [ ] `src/core/telegram.py` 구현:
+  - `send_message`: 상태·완료 알림 발송
+  - `ask_otp`: OTP 입력 요청 발송 후 본인 `allowed_chat_id` 응답만 long-polling으로 수신 (타임아웃·타인 메시지 무시)
+  - `request_approval`: 요약 메시지 + `[승인]` / `[거절]` 인라인 버튼 발송 후 콜백 응답 수신
+- [ ] MCP 도구(`telegram_send_message`, `telegram_ask_otp`, `telegram_request_approval`) 연결 및 실기기 테스트
+
+---
+
+## 3단계: 다우오피스 로그인 자동화 (`src/apps/daouoffice/auth.py`)
+
+- [ ] Playwright 패키지 추가 및 Chromium 브라우저 설치 (`playwright install chromium`)
+- [ ] `https://watchtek.daouoffice.com/login` 로그인 DOM 및 2FA(OTP) 화면 구조 파악
+- [ ] `src/apps/daouoffice/auth.py` 구현:
+  - `core.vault`에서 다우오피스 ID/PW를 로컬 코드 내부에서만 로드 (AI·로그 노출 금지)
+  - 저장된 세션 쿠키(`C:\Users\skyte\AppData\Local\my_automation\state\daouoffice\storage_state.json`) 우선 재사용
+  - 세션 만료 시 ID/PW 입력 → OTP 요구 시 `core.telegram.ask_otp()`로 번호 수신 및 자동 입력 → 로그인 후 `storage_state.json` 갱신
+- [ ] MCP 도구(`daouoffice_login`, `daouoffice_session_status`) 등록 및 실제 로그인 검증
+
+---
+
+## 4단계: 다우오피스 업무 이력 자동 작성 (`src/apps/daouoffice/worklog.py`)
+
+- [ ] 로그인된 세션으로 다우오피스 업무 이력 메뉴/화면 구조 및 필수 입력 필드 파악
+- [ ] 입력 데이터 원본 포맷 확정 (CSV / 엑셀 / Antigravity 채팅 지시 등)
+- [ ] `src/apps/daouoffice/worklog.py` 구현:
+  - 초안 입력 및 미리보기(Dry-run) 생성
+  - 최종 저장 전 `core.telegram.request_approval()`로 요약 전송 및 `[승인]` 시에만 저장 실행
+- [ ] MCP 도구(`daouoffice_draft_worklog`, `daouoffice_submit_worklog`) 등록 및 end-to-end 검증
+
+---
+
+## 5단계: 향후 서비스 확장 (`src/apps/<service>/`)
+
+- [ ] 공통 `src/core/vault.py` + `src/core/telegram.py`를 그대로 재사용해 추가 서비스(예: Redmine, Jenkins, 사내 포털 등) 앱 모듈 추가
+- [ ] 필요 시 `apps/<service>/` 모듈을 유지한 채 별도 MCP 진입점으로 분리 확장 가능
