@@ -116,10 +116,16 @@ class _FakeContext:
 class _FakePage:
     """Scriptable Playwright page stub driven by a sequence of DOM snapshots."""
 
-    def __init__(self, initial_url: str, snapshots_by_stage: list[dict[str, Any]]) -> None:
+    def __init__(
+        self,
+        initial_url: str,
+        snapshots_by_stage: list[dict[str, Any]],
+        auto_advance_on_wait: dict[int, int] | None = None,
+    ) -> None:
         self.url = initial_url
         self._stages = list(snapshots_by_stage)
         self._stage_idx = 0
+        self._auto_advance_on_wait = dict(auto_advance_on_wait or {})
         self.filled: list[tuple[str, str]] = []
         self.clicked: list[str] = []
         self.pressed: list[tuple[str, str]] = []
@@ -135,14 +141,24 @@ class _FakePage:
             self._stage_idx += 1
             self.url = str(self._stages[self._stage_idx].get("url") or self.url)
 
-    def goto(self, url: str, wait_until: str = "networkidle", timeout: int = 30000) -> None:
+    def goto(self, url: str, wait_until: str = "domcontentloaded", timeout: int = 30000) -> None:
         self.visited_urls.append(url)
         self._current()
 
     def wait_for_load_state(self, state: str, timeout: int = 5000) -> None:
         return None
 
+    def wait_for_selector(self, selector: str, timeout: int = 10000) -> None:
+        return None
+
     def wait_for_timeout(self, ms: int) -> None:
+        if self._stage_idx in self._auto_advance_on_wait:
+            remaining = self._auto_advance_on_wait[self._stage_idx] - 1
+            if remaining <= 0:
+                del self._auto_advance_on_wait[self._stage_idx]
+                self._advance()
+            else:
+                self._auto_advance_on_wait[self._stage_idx] = remaining
         return None
 
     def evaluate(self, script: str) -> dict[str, Any]:
@@ -250,7 +266,7 @@ def _otp_snapshot(split_boxes: bool = False, error_texts: list[str] | None = Non
 
 def _home_snapshot() -> dict[str, Any]:
     return {
-        "url": "https://watchtek.daouoffice.com/app/home",
+        "url": "https://watchtek.daouoffice.com/home",
         "title": "WatchTek DaouOffice",
         "inputs": [],
         "buttons": [],
@@ -266,6 +282,7 @@ def test_pure_detection_helpers() -> None:
     assert is_login_or_auth_url("https://watchtek.daouoffice.com/login") is True
     assert is_login_or_auth_url("https://watchtek.daouoffice.com/login/otp") is True
     assert is_login_or_auth_url("https://watchtek.daouoffice.com/") is True
+    assert is_login_or_auth_url("https://watchtek.daouoffice.com/home") is False
     assert is_login_or_auth_url("https://watchtek.daouoffice.com/app/home") is False
 
     assert has_captcha_signals({"iframes": [{"src": "https://www.google.com/recaptcha/api2"}]}) is True
@@ -289,13 +306,20 @@ def test_reuses_valid_saved_session_without_touching_vault(tmp_path: Path) -> No
     state_file.write_text('{"cookies": []}', encoding="utf-8")
 
     vault = _FakeVault()
-    page = _FakePage("https://watchtek.daouoffice.com/app/home", [_home_snapshot()])
+    page = _FakePage("https://watchtek.daouoffice.com/home", [_home_snapshot()])
 
     def runner(headless: bool, state_path: Path | None, fn: Any) -> Any:
         assert state_path == state_file
         return fn(_FakeContext(), page)
 
-    svc = DaouOfficeAuthService(cfg, vault=vault, browser_runner=runner)
+    svc = DaouOfficeAuthService(
+        cfg,
+        vault=vault,
+        browser_runner=runner,
+        probe_timeout_ms=100,
+        probe_min_settle_ms=0,
+        post_submit_timeout_ms=100,
+    )
     res = svc.login()
 
     assert res.ok is True
@@ -318,7 +342,14 @@ def test_fresh_login_without_otp_saves_state_and_redacts_secrets(tmp_path: Path)
     def runner(headless: bool, state_path: Path | None, fn: Any) -> Any:
         return fn(context, page)
 
-    svc = DaouOfficeAuthService(cfg, vault=vault, browser_runner=runner)
+    svc = DaouOfficeAuthService(
+        cfg,
+        vault=vault,
+        browser_runner=runner,
+        probe_timeout_ms=100,
+        probe_min_settle_ms=0,
+        post_submit_timeout_ms=100,
+    )
     res = svc.login()
 
     assert res.ok is True
@@ -362,6 +393,9 @@ def test_fresh_login_with_otp_retries_on_rejection_and_succeeds(tmp_path: Path) 
         vault=vault,
         telegram=tg,
         browser_runner=lambda _h, _s, fn: fn(context, page),
+        probe_timeout_ms=100,
+        probe_min_settle_ms=0,
+        post_submit_timeout_ms=100,
     )
     res = svc.login()
 
@@ -398,6 +432,9 @@ def test_otp_failure_stops_at_max_attempts_and_handles_cancel_timeout(tmp_path: 
         vault=vault,
         telegram=tg_fail,
         browser_runner=lambda _h, _s, fn: fn(_FakeContext(), page_fail),
+        probe_timeout_ms=100,
+        probe_min_settle_ms=0,
+        post_submit_timeout_ms=100,
     ).login(max_otp_attempts=3)
     assert res_fail.ok is False
     assert res_fail.status == "otp_failed"
@@ -491,9 +528,12 @@ def test_check_session_status_modes(tmp_path: Path) -> None:
     assert status_offline.authenticated is False
     assert status_offline.checked_live is False
 
-    page_valid = _FakePage("https://watchtek.daouoffice.com/app/home", [_home_snapshot()])
+    page_valid = _FakePage("https://watchtek.daouoffice.com/home", [_home_snapshot()])
     status_live_ok = DaouOfficeAuthService(
-        cfg, browser_runner=lambda _h, _s, fn: fn(_FakeContext(), page_valid)
+        cfg,
+        browser_runner=lambda _h, _s, fn: fn(_FakeContext(), page_valid),
+        probe_timeout_ms=100,
+        probe_min_settle_ms=0,
     ).check_session_status(check_live=True)
     assert status_live_ok.ok is True
     assert status_live_ok.authenticated is True
@@ -501,8 +541,46 @@ def test_check_session_status_modes(tmp_path: Path) -> None:
 
     page_expired = _FakePage("https://watchtek.daouoffice.com/login", [_login_snapshot()])
     status_live_expired = DaouOfficeAuthService(
-        cfg, browser_runner=lambda _h, _s, fn: fn(_FakeContext(), page_expired)
+        cfg,
+        browser_runner=lambda _h, _s, fn: fn(_FakeContext(), page_expired),
+        probe_timeout_ms=100,
+        probe_min_settle_ms=0,
     ).check_session_status(check_live=True)
     assert status_live_expired.ok is True
     assert status_live_expired.authenticated is False
     assert status_live_expired.checked_live is True
+
+
+def test_otp_submit_waits_for_async_redirect_and_succeeds_in_one_attempt(
+    tmp_path: Path,
+) -> None:
+    cfg = _make_cfg(tmp_path)
+    vault = _FakeVault()
+    tg = _FakeTelegram([OtpResult(ok=True, otp_code="123456", user_message_deleted=True)])
+    context = _FakeContext()
+    page = _FakePage(
+        "https://watchtek.daouoffice.com/login",
+        [
+            _login_snapshot(),
+            _otp_snapshot(split_boxes=False),
+            _otp_snapshot(split_boxes=False),
+            _home_snapshot(),
+        ],
+        auto_advance_on_wait={2: 2},
+    )
+
+    res = DaouOfficeAuthService(
+        cfg,
+        vault=vault,
+        telegram=tg,
+        browser_runner=lambda _h, _s, fn: fn(context, page),
+        probe_timeout_ms=100,
+        probe_min_settle_ms=0,
+        post_submit_timeout_ms=2000,
+    ).login()
+
+    assert res.ok is True
+    assert res.status == "logged_in_with_otp"
+    assert res.otp_attempts == 1
+    assert len(tg.prompts) == 1
+    assert res.current_url == "https://watchtek.daouoffice.com/home"

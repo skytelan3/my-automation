@@ -87,13 +87,13 @@
 ## 3단계: 다우오피스 로그인 자동화 (`src/apps/daouoffice/auth.py`)
 
 - [x] Playwright 패키지 추가 및 Chromium 브라우저 설치 (`playwright install chromium`)
-- [ ] `https://watchtek.daouoffice.com/login` 로그인 DOM 및 2FA(OTP) 화면 구조 파악 *(초기 로그인 DOM 파악 완료 · 2FA 화면은 실로그인 시 검증)*
+- [x] `https://watchtek.daouoffice.com/login` 로그인 DOM 및 2FA(OTP) 화면 구조 파악
 - [x] `src/apps/daouoffice/auth.py` 구현:
   - `core.vault`에서 다우오피스 ID/PW를 로컬 코드 내부에서만 로드 (AI·로그 노출 금지)
   - 저장된 세션 쿠키(`C:\Users\skyte\AppData\Local\my_automation\state\daouoffice\storage_state.json`) 우선 재사용
   - 세션 만료 시 ID/PW 입력 → OTP 요구 시 `core.telegram.ask_otp()`로 번호 수신 및 자동 입력 → 로그인 후 `storage_state.json` 갱신
   - 다우오피스 측 OTP 검증 실패(오기입·만료) 시 최대 3회까지 `core.telegram.ask_otp()`로 재요청 처리
-- [ ] MCP 도구(`daouoffice_login`, `daouoffice_session_status`) 등록 및 실제 로그인 검증 *(도구 등록 완료 · 실제 로그인 검증 대기)*
+- [x] MCP 도구(`daouoffice_login`, `daouoffice_session_status`) 등록 및 실제 로그인 검증
 
 ---
 

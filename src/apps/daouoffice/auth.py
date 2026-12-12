@@ -415,27 +415,74 @@ def _fill_and_submit_otp(page: Any, otp_code: str) -> bool:
     return True
 
 
+def _wait_for_session_probe_state(
+    page: Any,
+    timeout_ms: int = 8000,
+    min_settle_ms: int = 1000,
+) -> dict[str, Any]:
+    """Poll until saved-session navigation settles on /home or redirects to login/OTP."""
+    start = time.monotonic()
+    deadline = start + (timeout_ms / 1000.0)
+    snap = _capture_page_snapshot(page)
+    while time.monotonic() < deadline:
+        url = str(snap.get("url") or "")
+        visible_password = any(
+            isinstance(inp, dict)
+            and inp.get("visible")
+            and str(inp.get("type") or "").lower() == "password"
+            for inp in (snap.get("inputs") or [])
+        )
+        if is_login_or_auth_url(url) or visible_password or has_otp_signals(snap):
+            return snap
+        elapsed_ms = (time.monotonic() - start) * 1000.0
+        if len(str(snap.get("body_text") or "").strip()) >= 10 and elapsed_ms >= min_settle_ms:
+            return snap
+        page.wait_for_timeout(250)
+        snap = _capture_page_snapshot(page)
+    return snap
+
+
 def _wait_for_post_submit_state(
     page: Any,
     previous_url: str,
     timeout_ms: int = 10000,
+    expect_otp_exit: bool = False,
+    previous_error: str | None = None,
 ) -> dict[str, Any]:
     """Wait briefly after form submit for navigation, OTP screen, CAPTCHA, or login error."""
-    try:
-        page.wait_for_load_state("networkidle", timeout=min(timeout_ms, 5000))
-    except Exception:
-        pass
+    if not expect_otp_exit:
+        try:
+            page.wait_for_load_state("domcontentloaded", timeout=min(timeout_ms, 3000))
+        except Exception:
+            pass
 
-    deadline = time.monotonic() + (timeout_ms / 1000.0)
+    start = time.monotonic()
+    deadline = start + (timeout_ms / 1000.0)
     snapshot = _capture_page_snapshot(page)
     while time.monotonic() < deadline:
         current_url = str(snapshot.get("url") or "")
-        if current_url != previous_url and not is_login_or_auth_url(current_url):
+        visible_password = any(
+            isinstance(inp, dict)
+            and inp.get("visible")
+            and str(inp.get("type") or "").lower() == "password"
+            for inp in (snapshot.get("inputs") or [])
+        )
+        if (
+            current_url != previous_url
+            and not is_login_or_auth_url(current_url)
+            and not visible_password
+            and not has_otp_signals(snapshot)
+        ):
             return snapshot
-        if has_captcha_signals(snapshot) or has_otp_signals(snapshot):
+        if has_captcha_signals(snapshot):
             return snapshot
-        if extract_login_error(snapshot):
-            return snapshot
+        if not expect_otp_exit:
+            if has_otp_signals(snapshot) or extract_login_error(snapshot):
+                return snapshot
+        else:
+            err = extract_login_error(snapshot)
+            if err and (err != previous_error or (time.monotonic() - start) >= 1.5):
+                return snapshot
         page.wait_for_timeout(300)
         snapshot = _capture_page_snapshot(page)
     return snapshot
@@ -487,6 +534,9 @@ class DaouOfficeAuthService:
         telegram: TelegramService | None = None,
         telegram_factory: Callable[[], TelegramService] | None = None,
         browser_runner: Callable[[bool, Path | None, Callable[[Any, Any], Any]], Any] | None = None,
+        probe_timeout_ms: int = 8000,
+        probe_min_settle_ms: int = 1000,
+        post_submit_timeout_ms: int = 10000,
     ) -> None:
         self.cfg = cfg or load_config()
         self.vault = vault or GcpVaultService(self.cfg)
@@ -495,6 +545,9 @@ class DaouOfficeAuthService:
             lambda: TelegramService.from_vault(self.cfg, self.vault)
         )
         self._browser_runner = browser_runner or _default_browser_runner
+        self._probe_timeout_ms = probe_timeout_ms
+        self._probe_min_settle_ms = probe_min_settle_ms
+        self._post_submit_timeout_ms = post_submit_timeout_ms
 
     @property
     def state_dir(self) -> Path:
@@ -514,7 +567,7 @@ class DaouOfficeAuthService:
     @property
     def home_url(self) -> str:
         """Target authenticated home URL on the same origin."""
-        return f"{extract_origin(self.login_url)}/app/home"
+        return f"{extract_origin(self.login_url)}/home"
 
     def _get_telegram(self) -> TelegramService:
         if self._telegram is None:
@@ -557,8 +610,12 @@ class DaouOfficeAuthService:
 
     def _probe_saved_session(self, headless: bool) -> tuple[bool, str | None]:
         def _run(_context: Any, page: Any) -> tuple[bool, str | None]:
-            page.goto(self.home_url, wait_until="networkidle", timeout=30000)
-            snap = _capture_page_snapshot(page)
+            page.goto(self.home_url, wait_until="domcontentloaded", timeout=30000)
+            snap = _wait_for_session_probe_state(
+                page,
+                timeout_ms=self._probe_timeout_ms,
+                min_settle_ms=self._probe_min_settle_ms,
+            )
             return self._is_authenticated_snapshot(snap), snap.get("url")
 
         return self._browser_runner(headless, self.storage_state_path, _run)
@@ -648,7 +705,11 @@ class DaouOfficeAuthService:
         masked = mask_identifier(creds.username)
 
         def _perform_fresh_login(context: Any, page: Any) -> DaouOfficeLoginResult:
-            page.goto(self.login_url, wait_until="networkidle", timeout=30000)
+            page.goto(self.login_url, wait_until="domcontentloaded", timeout=30000)
+            try:
+                page.wait_for_selector('form input[type="password"]', timeout=10000)
+            except Exception:
+                pass
             initial_snap = _capture_page_snapshot(page)
 
             if has_captcha_signals(initial_snap):
@@ -682,7 +743,9 @@ class DaouOfficeAuthService:
                 )
 
             post_snap = _wait_for_post_submit_state(
-                page, str(initial_snap.get("url") or self.login_url)
+                page,
+                str(initial_snap.get("url") or self.login_url),
+                timeout_ms=self._post_submit_timeout_ms,
             )
 
             if has_captcha_signals(post_snap):
@@ -785,7 +848,11 @@ class DaouOfficeAuthService:
                         )
 
                     current_snap = _wait_for_post_submit_state(
-                        page, str(current_snap.get("url") or self.login_url)
+                        page,
+                        str(current_snap.get("url") or self.login_url),
+                        timeout_ms=self._post_submit_timeout_ms,
+                        expect_otp_exit=True,
+                        previous_error=extract_login_error(current_snap),
                     )
                     if has_captcha_signals(current_snap):
                         return DaouOfficeLoginResult(
