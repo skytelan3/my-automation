@@ -101,6 +101,7 @@ class OtpResult:
     timed_out: bool = False
     cancelled: bool = False
     message_id: int | None = None
+    user_message_deleted: bool = False
     error: str | None = None
 
     def __repr__(self) -> str:
@@ -108,7 +109,8 @@ class OtpResult:
         return (
             f"OtpResult(ok={self.ok!r}, otp_code={otp_display}, "
             f"timed_out={self.timed_out!r}, cancelled={self.cancelled!r}, "
-            f"message_id={self.message_id!r}, error={self.error!r})"
+            f"message_id={self.message_id!r}, "
+            f"user_message_deleted={self.user_message_deleted!r}, error={self.error!r})"
         )
 
     def to_safe_dict(self) -> dict[str, Any]:
@@ -121,6 +123,7 @@ class OtpResult:
             "timed_out": self.timed_out,
             "cancelled": self.cancelled,
             "message_id": self.message_id,
+            "user_message_deleted": self.user_message_deleted,
             "error": self.error,
         }
 
@@ -306,6 +309,23 @@ class TelegramService:
         except TelegramApiError as exc:
             logger.debug("Best-effort editMessageReplyMarkup failed: %s", exc)
 
+    def _best_effort_delete_message(self, message_id: int | None) -> bool:
+        if message_id is None:
+            return False
+        try:
+            self._api_call(
+                "deleteMessage",
+                {
+                    "chat_id": self._config.allowed_chat_id,
+                    "message_id": message_id,
+                },
+                timeout=10.0,
+            )
+            return True
+        except TelegramApiError as exc:
+            logger.debug("Best-effort deleteMessage failed: %s", exc)
+            return False
+
     def send_message(
         self,
         text: str,
@@ -334,6 +354,7 @@ class TelegramService:
         prompt: str = "🔐 OTP 인증 코드를 입력해 주세요.",
         timeout_seconds: int = 120,
         digits: int | None = 6,
+        delete_user_message: bool = True,
     ) -> OtpResult:
         """Prompt allowed_chat_id for an OTP code and wait via long-polling."""
         if not (1 <= timeout_seconds <= 600):
@@ -389,6 +410,12 @@ class TelegramService:
                 ):
                     continue
 
+                raw_msg_id = msg.get("message_id")
+                user_msg_id = (
+                    raw_msg_id
+                    if isinstance(raw_msg_id, int) and not isinstance(raw_msg_id, bool)
+                    else None
+                )
                 text = (msg.get("text") or "").strip()
                 if text.lower() in {"/cancel", "cancel", "취소"}:
                     self._ack_offset(offset)
@@ -402,23 +429,45 @@ class TelegramService:
                 if digits is not None:
                     normalized = re.sub(r"[\s-]+", "", text)
                     if re.fullmatch(rf"\d{{{digits}}}", normalized):
+                        deleted = (
+                            self._best_effort_delete_message(user_msg_id)
+                            if delete_user_message
+                            else False
+                        )
                         self._ack_offset(offset)
+                        if deleted:
+                            self._best_effort_send(
+                                "🔐 OTP 수신 완료 (보안을 위해 입력 메시지를 삭제했습니다.)"
+                            )
                         return OtpResult(
                             ok=True,
                             otp_code=normalized,
                             message_id=sent.message_id,
+                            user_message_deleted=deleted,
                         )
+                    if delete_user_message:
+                        self._best_effort_delete_message(user_msg_id)
                     self._best_effort_send(
-                        f"⚠️ {digits}자리 숫자 OTP를 입력해 주세요. (취소: /cancel)"
+                        f"⚠️ {digits}자리 숫자 OTP를 다시 입력해 주세요. (취소: /cancel)"
                     )
                     continue
 
                 if text:
+                    deleted = (
+                        self._best_effort_delete_message(user_msg_id)
+                        if delete_user_message
+                        else False
+                    )
                     self._ack_offset(offset)
+                    if deleted:
+                        self._best_effort_send(
+                            "🔐 OTP 수신 완료 (보안을 위해 입력 메시지를 삭제했습니다.)"
+                        )
                     return OtpResult(
                         ok=True,
                         otp_code=text,
                         message_id=sent.message_id,
+                        user_message_deleted=deleted,
                     )
 
         self._ack_offset(offset)

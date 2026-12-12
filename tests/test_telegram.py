@@ -99,12 +99,17 @@ def test_send_message_success_and_token_redaction() -> None:
 def test_ask_otp_flushes_stale_ignores_intruder_and_masks_otp() -> None:
     get_updates_round = 0
     sent_texts: list[str] = []
+    deleted_message_ids: list[int] = []
 
     def handler(method: str, payload: dict[str, Any], timeout: float | None, idx: int) -> _FakeHttpResponse:
         nonlocal get_updates_round
         if method == "sendMessage":
             sent_texts.append(payload["text"])
             return _FakeHttpResponse(200, {"ok": True, "result": {"message_id": 100 + len(sent_texts)}})
+        if method == "deleteMessage":
+            assert payload["chat_id"] == ALLOWED_CHAT_ID
+            deleted_message_ids.append(payload["message_id"])
+            return _FakeHttpResponse(200, {"ok": True, "result": True})
         if method == "getUpdates":
             get_updates_round += 1
             if get_updates_round == 1:
@@ -117,6 +122,7 @@ def test_ask_otp_flushes_stale_ignores_intruder_and_masks_otp() -> None:
                             {
                                 "update_id": 50,
                                 "message": {
+                                    "message_id": 500,
                                     "chat": {"id": ALLOWED_CHAT_ID, "type": "private"},
                                     "from": {"id": ALLOWED_CHAT_ID, "is_bot": False},
                                     "text": "999999",
@@ -140,6 +146,7 @@ def test_ask_otp_flushes_stale_ignores_intruder_and_masks_otp() -> None:
                             {
                                 "update_id": 51,
                                 "message": {
+                                    "message_id": 501,
                                     "chat": {"id": INTRUDER_CHAT_ID, "type": "private"},
                                     "from": {"id": INTRUDER_CHAT_ID, "is_bot": False},
                                     "text": "000000",
@@ -148,6 +155,7 @@ def test_ask_otp_flushes_stale_ignores_intruder_and_masks_otp() -> None:
                             {
                                 "update_id": 52,
                                 "message": {
+                                    "message_id": 502,
                                     "chat": {"id": ALLOWED_CHAT_ID, "type": "private"},
                                     "from": {"id": ALLOWED_CHAT_ID, "is_bot": True},
                                     "text": "111111",
@@ -156,6 +164,7 @@ def test_ask_otp_flushes_stale_ignores_intruder_and_masks_otp() -> None:
                             {
                                 "update_id": 53,
                                 "message": {
+                                    "message_id": 503,
                                     "chat": {"id": ALLOWED_CHAT_ID, "type": "private"},
                                     "from": {"id": ALLOWED_CHAT_ID, "is_bot": False},
                                     "text": "abc",
@@ -175,6 +184,7 @@ def test_ask_otp_flushes_stale_ignores_intruder_and_masks_otp() -> None:
                             {
                                 "update_id": 54,
                                 "message": {
+                                    "message_id": 504,
                                     "chat": {"id": ALLOWED_CHAT_ID, "type": "private"},
                                     "from": {"id": ALLOWED_CHAT_ID, "is_bot": False},
                                     "text": "482 910",
@@ -192,14 +202,74 @@ def test_ask_otp_flushes_stale_ignores_intruder_and_masks_otp() -> None:
     assert res.ok is True
     assert res.otp_code == "482910"
     assert res.message_id == 101
+    assert res.user_message_deleted is True
+    assert deleted_message_ids == [503, 504]
     assert "482910" not in repr(res)
     assert "482910" not in json.dumps(res.to_safe_dict())
     assert res.to_safe_dict()["otp_masked"] == "48****"
     assert res.to_safe_dict()["otp_length"] == 6
+    assert res.to_safe_dict()["user_message_deleted"] is True
     assert mask_otp("482910") == "48****"
     assert mask_otp("12") == "***"
     assert sent_texts[0] == "OTP 입력"
     assert any("6자리 숫자 OTP" in t for t in sent_texts[1:])
+    assert any("입력 메시지를 삭제했습니다" in t for t in sent_texts)
+
+
+def test_ask_otp_delete_user_message_opt_out_and_failure_resilience() -> None:
+    def _make_handler(delete_fails: bool) -> tuple[Any, list[int]]:
+        deleted_ids: list[int] = []
+
+        def handler(method: str, payload: dict[str, Any], timeout: float | None, idx: int) -> _FakeHttpResponse:
+            if method == "sendMessage":
+                return _FakeHttpResponse(200, {"ok": True, "result": {"message_id": 300}})
+            if method == "deleteMessage":
+                deleted_ids.append(payload["message_id"])
+                if delete_fails:
+                    return _FakeHttpResponse(
+                        400,
+                        {"ok": False, "error_code": 400, "description": "Bad Request: message can't be deleted"},
+                    )
+                return _FakeHttpResponse(200, {"ok": True, "result": True})
+            if method == "getUpdates":
+                if payload.get("timeout", 0) > 0:
+                    return _FakeHttpResponse(
+                        200,
+                        {
+                            "ok": True,
+                            "result": [
+                                {
+                                    "update_id": 10,
+                                    "message": {
+                                        "message_id": 777,
+                                        "chat": {"id": ALLOWED_CHAT_ID, "type": "private"},
+                                        "from": {"id": ALLOWED_CHAT_ID, "is_bot": False},
+                                        "text": "654321",
+                                    },
+                                }
+                            ],
+                        },
+                    )
+                return _FakeHttpResponse(200, {"ok": True, "result": []})
+            raise AssertionError(method)
+
+        return handler, deleted_ids
+
+    opt_out_handler, opt_out_deleted = _make_handler(delete_fails=False)
+    svc_opt_out = TelegramService(_make_config(), session=_FakeSession(opt_out_handler), clock=_FakeClock())
+    res_opt_out = svc_opt_out.ask_otp(timeout_seconds=10, delete_user_message=False)
+    assert res_opt_out.ok is True
+    assert res_opt_out.otp_code == "654321"
+    assert res_opt_out.user_message_deleted is False
+    assert opt_out_deleted == []
+
+    fail_handler, fail_deleted = _make_handler(delete_fails=True)
+    svc_fail = TelegramService(_make_config(), session=_FakeSession(fail_handler), clock=_FakeClock())
+    res_fail = svc_fail.ask_otp(timeout_seconds=10, delete_user_message=True)
+    assert res_fail.ok is True
+    assert res_fail.otp_code == "654321"
+    assert res_fail.user_message_deleted is False
+    assert fail_deleted == [777]
 
 
 def test_ask_otp_cancel_and_timeout() -> None:

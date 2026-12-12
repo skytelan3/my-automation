@@ -51,6 +51,7 @@ def telegram_ask_otp(
     prompt: str = "🔐 OTP 인증 코드를 입력해 주세요.",
     timeout_seconds: int = 120,
     digits: int | None = 6,
+    delete_user_message: bool = True,
 ) -> dict[str, Any]:
     """Request an OTP code via Telegram and return only masked confirmation metadata."""
     try:
@@ -59,6 +60,7 @@ def telegram_ask_otp(
             prompt=prompt,
             timeout_seconds=timeout_seconds,
             digits=digits,
+            delete_user_message=delete_user_message,
         )
         return result.to_safe_dict()
     except (FileNotFoundError, ValueError, TelegramApiError) as exc:

@@ -94,13 +94,19 @@ def cmd_telegram_send(text: str) -> int:
     return 0
 
 
-def cmd_telegram_ask_otp(prompt: str, timeout: int, digits: int | None) -> int:
+def cmd_telegram_ask_otp(
+    prompt: str,
+    timeout: int,
+    digits: int | None,
+    delete_user_message: bool = True,
+) -> int:
     """Request an OTP via Telegram and print masked confirmation metadata."""
     try:
         result = TelegramService.from_vault(load_config()).ask_otp(
             prompt=prompt,
             timeout_seconds=timeout,
             digits=digits,
+            delete_user_message=delete_user_message,
         )
     except (FileNotFoundError, ValueError, TelegramApiError) as exc:
         print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False, indent=2))
@@ -158,6 +164,11 @@ def build_parser() -> argparse.ArgumentParser:
         default=6,
         help="요구할 숫자 자릿수 (0 이하 지정 시 자유 형식)",
     )
+    p_tg_otp.add_argument(
+        "--keep-message",
+        action="store_true",
+        help="OTP 수신 후 사용자가 입력한 텔레그램 메시지를 자동 삭제하지 않고 유지",
+    )
 
     p_tg_app = sub.add_parser("telegram-approval", help="Telegram [승인/거절] 인라인 버튼 테스트")
     p_tg_app.add_argument("summary", help="승인 요청 요약 메시지")
@@ -179,7 +190,12 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_telegram_send(args.text)
     if args.command == "telegram-ask-otp":
         digits = args.digits if args.digits > 0 else None
-        return cmd_telegram_ask_otp(args.prompt, args.timeout, digits)
+        return cmd_telegram_ask_otp(
+            args.prompt,
+            args.timeout,
+            digits,
+            delete_user_message=not args.keep_message,
+        )
     if args.command == "telegram-approval":
         return cmd_telegram_approval(args.summary, args.timeout)
     return 1
