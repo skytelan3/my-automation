@@ -18,10 +18,12 @@ from src.core.vault import (
     mask_identifier,
 )
 from src.mcp_server import (
+    daouoffice_draft_worklog,
     daouoffice_get_catalog,
     daouoffice_get_team_worklogs,
     daouoffice_login,
     daouoffice_session_status,
+    daouoffice_submit_worklog,
     daouoffice_sync_catalog,
     mcp,
     telegram_ask_otp,
@@ -223,6 +225,8 @@ def test_mcp_server_registers_and_runs_vault_health_check(
     assert "daouoffice_sync_catalog" in tool_names
     assert "daouoffice_get_catalog" in tool_names
     assert "daouoffice_get_team_worklogs" in tool_names
+    assert "daouoffice_draft_worklog" in tool_names
+    assert "daouoffice_submit_worklog" in tool_names
 
     result = vault_health_check()
     assert result["ok"] is False
@@ -261,3 +265,11 @@ def test_mcp_server_registers_and_runs_vault_health_check(
     daou_wl = daouoffice_get_team_worklogs()
     assert daou_wl["ok"] is False
     assert "error" in daou_wl
+
+    daou_draft = daouoffice_draft_worklog([])
+    assert daou_draft["ok"] is False
+    assert "error" in daou_draft
+
+    daou_submit = daouoffice_submit_worklog("wl-missing")
+    assert daou_submit["ok"] is False
+    assert "error" in daou_submit

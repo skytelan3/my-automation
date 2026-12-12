@@ -378,3 +378,144 @@ def summarize_catalog(
             for c in category_tree
         ],
     }
+
+
+def resolve_option(
+    catalog: dict[str, Any], cid: str, value_or_label: str | int
+) -> tuple[str, str]:
+    """Resolve a Works option code or label against active options for a field."""
+    fields = catalog.get("fields") or {}
+    fld = fields.get(cid)
+    if not isinstance(fld, dict):
+        raise ValueError(f"기준 정보에 필드({cid})가 없습니다.")
+
+    options: dict[str, str] = fld.get("options") or {}
+    active: list[dict[str, str]] = fld.get("active_options") or []
+    fld_label = fld.get("label") or cid
+
+    raw_str = str(value_or_label).strip()
+    if not raw_str:
+        allowed = ", ".join(opt["label"] for opt in active)
+        raise ValueError(f"'{fld_label}' 값이 비어 있습니다. 선택 가능: [{allowed}]")
+
+    if raw_str in options:
+        lbl = options[raw_str]
+        if lbl == "선택안함" or raw_str == "-999":
+            allowed = ", ".join(opt["label"] for opt in active)
+            raise ValueError(f"'{fld_label}'에 '선택안함'은 사용할 수 없습니다. 선택 가능: [{allowed}]")
+        return raw_str, lbl
+
+    lowered = raw_str.lower()
+    for opt in active:
+        if opt["label"].strip().lower() == lowered:
+            return opt["value"], opt["label"]
+
+    partial = [opt for opt in active if lowered in opt["label"].strip().lower()]
+    if len(partial) == 1:
+        return partial[0]["value"], partial[0]["label"]
+    if len(partial) > 1:
+        candidates = ", ".join(opt["label"] for opt in partial)
+        raise ValueError(f"'{fld_label}' 값 {raw_str!r}이(가) 모호합니다. 후보: [{candidates}]")
+
+    allowed = ", ".join(opt["label"] for opt in active)
+    raise ValueError(
+        f"'{fld_label}'에서 {raw_str!r}을(를) 찾을 수 없습니다. 선택 가능: [{allowed}]"
+    )
+
+
+def resolve_single_contact(catalog: dict[str, Any], name_or_query: str) -> dict[str, Any]:
+    """Resolve a unique collaborator contact (or team member) by name/query."""
+    needle = name_or_query.strip()
+    if not needle:
+        raise ValueError("담당자 이름이 비어 있습니다.")
+
+    pool: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+    for entry in list(catalog.get("contacts") or []) + list(catalog.get("team_members") or []):
+        if isinstance(entry, dict) and entry.get("id"):
+            eid = str(entry["id"])
+            if eid not in seen_ids:
+                seen_ids.add(eid)
+                pool.append(entry)
+
+    lowered = needle.lower()
+    exact = [
+        c
+        for c in pool
+        if str(c.get("full_name") or "").strip().lower() == lowered
+        or str(c.get("name") or "").strip().lower() == lowered
+    ]
+    if len(exact) == 1:
+        return exact[0]
+    if len(exact) > 1:
+        names = ", ".join(
+            f"{c.get('full_name')}({c.get('dept_name') or '-'})" for c in exact
+        )
+        raise ValueError(f"담당자 {needle!r}이(가) 여러 명 있습니다. 부서/직급을 포함해 지정해 주세요: [{names}]")
+
+    partial = [
+        c
+        for c in pool
+        if lowered
+        in " ".join(
+            str(c.get(k) or "") for k in ("name", "full_name", "dept_name", "position")
+        ).lower()
+    ]
+    if len(partial) == 1:
+        return partial[0]
+    if len(partial) > 1:
+        names = ", ".join(
+            f"{c.get('full_name')}({c.get('dept_name') or '-'})" for c in partial[:8]
+        )
+        raise ValueError(f"담당자 {needle!r} 검색 결과가 여러 건입니다: [{names}]")
+
+    raise ValueError(
+        f"로컬 캐시에서 담당자 {needle!r}을(를) 찾을 수 없습니다. "
+        "daouoffice-sync-catalog를 다시 실행하거나 이름/부서를 확인해 주세요."
+    )
+
+
+def resolve_single_department(catalog: dict[str, Any], name_or_query: str) -> dict[str, Any]:
+    """Resolve a unique department entry from cached departments."""
+    needle = name_or_query.strip()
+    if not needle:
+        raise ValueError("요청부서 이름이 비어 있습니다.")
+
+    depts = [d for d in (catalog.get("departments") or []) if isinstance(d, dict) and d.get("id")]
+    lowered = needle.lower()
+    exact = [d for d in depts if str(d.get("name") or "").strip().lower() == lowered]
+    if len(exact) == 1:
+        return exact[0]
+
+    partial = [d for d in depts if lowered in str(d.get("name") or "").lower()]
+    if len(partial) == 1:
+        return partial[0]
+    if len(partial) > 1:
+        names = ", ".join(str(d.get("name")) for d in partial[:8])
+        raise ValueError(f"요청부서 {needle!r} 검색 결과가 여러 건입니다: [{names}]")
+
+    raise ValueError(f"로컬 캐시에서 요청부서 {needle!r}을(를) 찾을 수 없습니다.")
+
+
+def to_works_user_payload(entry: dict[str, Any]) -> dict[str, Any]:
+    """Convert a cached user entry into a Works doc API user object."""
+    payload: dict[str, Any] = {
+        "id": str(entry["id"]),
+        "name": entry.get("name"),
+        "position": entry.get("position"),
+        "fullName": entry.get("full_name"),
+        "deptId": entry.get("dept_id"),
+        "deptName": entry.get("dept_name"),
+        "loginId": entry.get("login_id"),
+    }
+    return {k: v for k, v in payload.items() if v is not None}
+
+
+def to_works_dept_payload(entry: dict[str, Any]) -> dict[str, Any]:
+    """Convert a cached department entry into a Works doc API department object."""
+    payload: dict[str, Any] = {
+        "id": str(entry["id"]),
+        "name": entry.get("name"),
+        "code": entry.get("code"),
+    }
+    return {k: v for k, v in payload.items() if v is not None}

@@ -176,5 +176,40 @@ def daouoffice_get_team_worklogs(
         return {"ok": False, "error": str(exc)}
 
 
+@mcp.tool()
+def daouoffice_draft_worklog(
+    items: list[dict[str, Any]],
+    auto_plan_prefix: bool = True,
+) -> dict[str, Any]:
+    """Validate and create a dry-run draft of one or more DaouOffice worklogs for approval."""
+    try:
+        service = DaouOfficeWorklogService(load_config())
+        return service.draft_worklogs(items=items, auto_plan_prefix=auto_plan_prefix)
+    except (FileNotFoundError, ValueError, DaouOfficeWorklogError, RuntimeError) as exc:
+        return {"ok": False, "error": str(exc)}
+
+
+@mcp.tool()
+def daouoffice_submit_worklog(
+    draft_id: str,
+    approval_timeout_seconds: int = 300,
+) -> dict[str, Any]:
+    """Send a pending worklog draft to Telegram for approval and submit to DaouOffice only if approved."""
+    try:
+        service = DaouOfficeWorklogService(load_config())
+        return service.submit_worklog_draft(
+            draft_id=draft_id,
+            approval_timeout_seconds=approval_timeout_seconds,
+        )
+    except (
+        FileNotFoundError,
+        ValueError,
+        TelegramApiError,
+        DaouOfficeWorklogError,
+        RuntimeError,
+    ) as exc:
+        return {"ok": False, "error": str(exc)}
+
+
 if __name__ == "__main__":
     mcp.run(transport="stdio")

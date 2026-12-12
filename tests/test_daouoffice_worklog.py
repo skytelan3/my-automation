@@ -36,9 +36,11 @@ from src.apps.daouoffice.worklog import (
     resolve_date_range,
 )
 from src.core.config import AppConfig
+from src.core.telegram import ApprovalResult, TelegramSendResult
 
 
 def _make_cfg(tmp_path: Path) -> AppConfig:
+    tmp_path.mkdir(parents=True, exist_ok=True)
     cred_path = tmp_path / "gcp-sa-key.json"
     cred_path.write_text('{"type": "service_account"}', encoding="utf-8")
     return AppConfig(
@@ -128,6 +130,38 @@ def _sample_fields() -> dict[str, Any]:
                 ],
             },
             {
+                "cid": "_4imcyd3az",
+                "label": "통합 검증 하위 업무 구분",
+                "fieldType": "radio",
+                "valueType": "SELECT",
+                "properties": {"required": False},
+                "options": [
+                    {"value": -999, "displayText": "선택안함"},
+                    {"value": 0, "displayText": "검증 계획 업무"},
+                ],
+            },
+            {
+                "cid": "_je5xz6khy",
+                "label": "유관 부서 구분",
+                "fieldType": "radio",
+                "valueType": "SELECT",
+                "properties": {"required": True},
+                "options": [
+                    {"value": 0, "displayText": "선택안함"},
+                    {"value": 1, "displayText": "기술"},
+                ],
+            },
+            {
+                "cid": "_ujjx41uab",
+                "label": "유관 부서 업무 구분",
+                "fieldType": "radio",
+                "valueType": "SELECT",
+                "properties": {"required": False},
+                "options": [
+                    {"value": 1, "displayText": "일감 이관"},
+                ],
+            },
+            {
                 "cid": "_pw15689j9",
                 "label": "내부 업무 구분",
                 "fieldType": "radio",
@@ -135,6 +169,7 @@ def _sample_fields() -> dict[str, Any]:
                 "properties": {"required": True},
                 "options": [
                     {"value": 0, "displayText": "선택안함"},
+                    {"value": 1, "displayText": "일반 회의"},
                     {"value": 2, "displayText": "정기 보고서"},
                 ],
             },
@@ -200,9 +235,10 @@ def _sample_collab_docs() -> list[dict[str, Any]]:
 
 
 class _FakeApiClient:
-    def __init__(self, responses: dict[tuple[str, str], dict[str, Any]]) -> None:
-        self._responses = responses
+    def __init__(self, responses: dict[tuple[str, str], dict[str, Any]] | None = None) -> None:
+        self._responses = responses or {}
         self.calls: list[tuple[str, dict[str, Any] | None]] = []
+        self.posts: list[tuple[str, dict[str, Any]]] = []
 
     def get_json(self, path: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
         self.calls.append((path, params))
@@ -213,6 +249,26 @@ class _FakeApiClient:
         if (path, "") in self._responses:
             return self._responses[(path, "")]
         raise AssertionError(f"Unexpected API call: {path} params={params}")
+
+    def post_json(self, path: str, payload: dict[str, Any]) -> dict[str, Any]:
+        self.posts.append((path, payload))
+        doc_id = f"created-{len(self.posts)}"
+        return {"code": "200", "message": "OK", "data": {"id": doc_id}}
+
+
+class _FakeApprovalTelegram:
+    def __init__(self, approval: ApprovalResult) -> None:
+        self._approval = approval
+        self.requests: list[str] = []
+        self.sent_messages: list[str] = []
+
+    def request_approval(self, summary: str, timeout_seconds: int = 300) -> ApprovalResult:
+        self.requests.append(summary)
+        return self._approval
+
+    def send_message(self, text: str) -> TelegramSendResult:
+        self.sent_messages.append(text)
+        return TelegramSendResult(ok=True, chat_id=12345, message_id=99)
 
 
 def test_resolve_date_range_variants() -> None:
@@ -397,3 +453,187 @@ def test_session_expired_error_when_storage_state_missing(tmp_path: Path) -> Non
 
     with pytest.raises(DaouOfficeSessionExpiredError):
         svc.get_team_worklogs(period="today", reference_date="2026-12-11")
+
+
+def _seed_service_with_catalog(
+    tmp_path: Path,
+    api_client: _FakeApiClient | None = None,
+    telegram: _FakeApprovalTelegram | None = None,
+) -> DaouOfficeWorklogService:
+    cfg = _make_cfg(tmp_path)
+    svc = DaouOfficeWorklogService(
+        cfg,
+        api_client=api_client or _FakeApiClient(),
+        telegram=telegram,
+    )
+    save_catalog(
+        svc.catalog_path,
+        build_catalog_from_api_payloads(
+            applet_id=svc.applet_id,
+            base_payload=_sample_base(),
+            fields_payload=_sample_fields(),
+            session_payload=_sample_session(),
+            collab_docs=_sample_collab_docs(),
+        ),
+    )
+    return svc
+
+
+def test_draft_worklogs_batch_collab_and_plan_prefix(tmp_path: Path) -> None:
+    svc = _seed_service_with_catalog(tmp_path)
+
+    draft = svc.draft_worklogs(
+        [
+            {
+                "title": "내부 보안 개발 회의",
+                "category": "내부 업무",
+                "sub_category": "일반 회의",
+                "hours": 3,
+                "status": "종료",
+                "work_date": "2026-12-13",
+                "content": "엔진개발실 통신구간 암호화 제의 논의\n금요일 후속 회의 예정",
+            },
+            {
+                "title": "베타 통합 검증 규격 산정",
+                "category": "통합 검증 업무",
+                "sub_category": "베타 통합 검증(OS)",
+                "sub_category_2": "검증 계획 업무",
+                "hours": 2.5,
+                "status": "진행중",
+                "work_date": "2026-12-13",
+                "content": "디스크 규격산정 보고서 작성 진행 중",
+            },
+            {
+                "title": "기술지원 일감 이관",
+                "category": "유관 부서 협업 검증",
+                "sub_category": "기술",
+                "sub_category_2": "일감 이관",
+                "hours": 0.5,
+                "requester_names": ["박담당"],
+                "req_note": "패치 문의",
+                "content": "신속대응파트 패치 일감 이관 처리",
+            },
+            {
+                "title": "일간 업무 보고",
+                "category": "내부 업무",
+                "sub_category": "정기 보고서",
+                "hours": 0.5,
+                "content": "[진행 업무]\n1. 보안 회의\n\n[예정 업무]\n1. 규격 산정",
+                "planned_next_items": [
+                    {
+                        "title": "베타 통합 검증(OS)",
+                        "detail": "디스크 규격산정 보고서 완료",
+                        "expected_hours": 2.0,
+                    }
+                ],
+            },
+        ]
+    )
+
+    assert draft["ok"] is True
+    assert draft["status"] == "pending"
+    assert draft["item_count"] == 4
+    assert draft["total_hours"] == 6.5
+    assert len(draft["warnings"]) == 1  # item 2 is 진행중 without progress
+
+    stored = svc._load_drafts()[draft["draft_id"]]
+    p0, p1, p2, p3 = stored["payloads"]
+    assert p0["values"][FIELD_CATEGORY] == "5"
+    assert p0["values"]["_pw15689j9"] == "1"
+    assert p1["values"][FIELD_CATEGORY] == "0"
+    assert p1["values"]["_t6fdejqc0"] == "3"
+    assert p1["values"]["_4imcyd3az"] == "0"
+    assert p2["values"][FIELD_REQ_USERS][0]["id"] == "5001"
+    assert p2["values"][FIELD_REQ_DEPTS][0]["name"] == "신속대응파트"
+    assert p3["values"][FIELD_TITLE] == "[계획] 일간 업무 보고"
+    assert p3["values"][FIELD_PLAN_TITLES] == ["베타 통합 검증(OS)"]
+    assert p3["values"][FIELD_PLAN_DETAILS] == ["디스크 규격산정 보고서 완료"]
+    assert p3["values"][FIELD_PLAN_HOURS] == [2.0]
+    assert p3["values"][FIELD_PLAN_STATUS] == ["1"]
+
+    # Validation checks
+    with pytest.raises(ValueError, match="하위 구분"):
+        svc.draft_worklogs([{"title": "누락", "category": "내부 업무", "content": "x"}])
+    with pytest.raises(ValueError, match="찾을 수 없습니다"):
+        svc.draft_worklogs(
+            [
+                {
+                    "title": "협업",
+                    "category": "유관 부서 협업 검증",
+                    "sub_category": "기술",
+                    "requester_names": ["없는사람"],
+                    "content": "x",
+                }
+            ]
+        )
+
+
+def test_submit_worklog_draft_approval_reject_and_timeout(tmp_path: Path) -> None:
+    # 1. Approved -> POSTs items, prevents duplicate submit
+    api_ok = _FakeApiClient()
+    tg_ok = _FakeApprovalTelegram(
+        ApprovalResult(ok=True, approved=True, decision="approved", request_id="r1")
+    )
+    svc_ok = _seed_service_with_catalog(tmp_path, api_client=api_ok, telegram=tg_ok)
+    draft = svc_ok.draft_worklogs(
+        [
+            {
+                "title": "보안 회의",
+                "category": "내부 업무",
+                "sub_category": "일반 회의",
+                "hours": 3,
+                "content": "회의 내용",
+            },
+            {
+                "title": "규격 산정",
+                "category": "통합 검증 업무",
+                "sub_category": "베타 통합 검증(OS)",
+                "hours": 2.5,
+                "status": "진행중",
+                "progress": 50,
+                "content": "보고서 작성",
+            },
+        ]
+    )
+    submit_res = svc_ok.submit_worklog_draft(draft["draft_id"])
+    assert submit_res["ok"] is True
+    assert submit_res["approved"] is True
+    assert submit_res["submitted_count"] == 2
+    assert len(api_ok.posts) == 2
+    assert len(tg_ok.sent_messages) == 1
+    assert "created-1" in (submit_res["created_docs"][0]["doc_url"] or "")
+
+    dup_res = svc_ok.submit_worklog_draft(draft["draft_id"])
+    assert dup_res["ok"] is False
+    assert dup_res["decision"] == "already_submitted"
+    assert len(api_ok.posts) == 2
+
+    # 2. Rejected -> zero POSTs, draft marked rejected
+    api_rej = _FakeApiClient()
+    tg_rej = _FakeApprovalTelegram(
+        ApprovalResult(ok=True, approved=False, decision="rejected", request_id="r2")
+    )
+    svc_rej = _seed_service_with_catalog(tmp_path / "rej", api_client=api_rej, telegram=tg_rej)
+    d_rej = svc_rej.draft_worklogs(
+        [{"title": "A", "category": "내부 업무", "sub_category": "일반 회의", "content": "B"}]
+    )
+    res_rej = svc_rej.submit_worklog_draft(d_rej["draft_id"])
+    assert res_rej["ok"] is False
+    assert res_rej["decision"] == "rejected"
+    assert api_rej.posts == []
+    assert svc_rej._load_drafts()[d_rej["draft_id"]]["status"] == "rejected"
+
+    # 3. Timeout -> zero POSTs, draft stays pending
+    api_to = _FakeApiClient()
+    tg_to = _FakeApprovalTelegram(
+        ApprovalResult(ok=False, approved=False, decision="timeout", timed_out=True, error="시간 초과")
+    )
+    svc_to = _seed_service_with_catalog(tmp_path / "to", api_client=api_to, telegram=tg_to)
+    d_to = svc_to.draft_worklogs(
+        [{"title": "A", "category": "내부 업무", "sub_category": "일반 회의", "content": "B"}]
+    )
+    res_to = svc_to.submit_worklog_draft(d_to["draft_id"])
+    assert res_to["ok"] is False
+    assert res_to["decision"] == "timeout"
+    assert api_to.posts == []
+    assert svc_to._load_drafts()[d_to["draft_id"]]["status"] == "pending"

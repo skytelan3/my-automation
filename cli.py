@@ -6,6 +6,7 @@ import argparse
 import asyncio
 import getpass
 import json
+from pathlib import Path
 import sys
 
 from src.apps.daouoffice import (
@@ -135,6 +136,44 @@ def cmd_telegram_approval(summary: str, timeout: int) -> int:
     return 0 if result.ok else 1
 
 
+def cmd_daouoffice_draft(json_str: str | None = None, json_file: str | None = None) -> int:
+    """Validate and preview a worklog draft from JSON input without submitting."""
+    try:
+        if json_file:
+            raw = Path(json_file).read_text(encoding="utf-8")
+        elif json_str:
+            raw = json_str
+        else:
+            raise ValueError("--json 또는 --json-file 중 하나를 지정해야 합니다.")
+        parsed = json.loads(raw)
+        items = parsed if isinstance(parsed, list) else [parsed]
+        res = DaouOfficeWorklogService(load_config()).draft_worklogs(items=items)
+    except (FileNotFoundError, ValueError, DaouOfficeWorklogError, RuntimeError) as exc:
+        print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False, indent=2))
+        return 1
+    print(json.dumps(res, ensure_ascii=False, indent=2))
+    return 0 if res.get("ok") else 1
+
+
+def cmd_daouoffice_submit(draft_id: str, timeout: int = 300) -> int:
+    """Request Telegram approval and submit a saved worklog draft to DaouOffice."""
+    try:
+        res = DaouOfficeWorklogService(load_config()).submit_worklog_draft(
+            draft_id=draft_id, approval_timeout_seconds=timeout
+        )
+    except (
+        FileNotFoundError,
+        ValueError,
+        TelegramApiError,
+        DaouOfficeWorklogError,
+        RuntimeError,
+    ) as exc:
+        print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False, indent=2))
+        return 1
+    print(json.dumps(res, ensure_ascii=False, indent=2))
+    return 0 if res.get("ok") else 1
+
+
 def cmd_daouoffice_sync_catalog(pages: int = 3) -> int:
     """Sync DaouOffice DX-part categories and contacts to local cache."""
     try:
@@ -220,6 +259,44 @@ def cmd_daouoffice_login(
         return 1
     print(json.dumps(result.to_dict(), ensure_ascii=False, indent=2))
     return 0 if result.ok else 1
+
+
+def cmd_daouoffice_draft(json_str: str | None = None, json_file: str | None = None) -> int:
+    """Validate and preview a worklog draft from JSON input without submitting."""
+    try:
+        if json_file:
+            raw = Path(json_file).read_text(encoding="utf-8")
+        elif json_str:
+            raw = json_str
+        else:
+            raise ValueError("--json 또는 --json-file 중 하나를 지정해야 합니다.")
+        parsed = json.loads(raw)
+        items = parsed if isinstance(parsed, list) else [parsed]
+        res = DaouOfficeWorklogService(load_config()).draft_worklogs(items=items)
+    except (FileNotFoundError, ValueError, DaouOfficeWorklogError, RuntimeError) as exc:
+        print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False, indent=2))
+        return 1
+    print(json.dumps(res, ensure_ascii=False, indent=2))
+    return 0 if res.get("ok") else 1
+
+
+def cmd_daouoffice_submit(draft_id: str, timeout: int = 300) -> int:
+    """Request Telegram approval and submit a saved worklog draft to DaouOffice."""
+    try:
+        res = DaouOfficeWorklogService(load_config()).submit_worklog_draft(
+            draft_id=draft_id, approval_timeout_seconds=timeout
+        )
+    except (
+        FileNotFoundError,
+        ValueError,
+        TelegramApiError,
+        DaouOfficeWorklogError,
+        RuntimeError,
+    ) as exc:
+        print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False, indent=2))
+        return 1
+    print(json.dumps(res, ensure_ascii=False, indent=2))
+    return 0 if res.get("ok") else 1
 
 
 def cmd_daouoffice_sync_catalog(pages: int = 3) -> int:
@@ -386,6 +463,21 @@ def build_parser() -> argparse.ArgumentParser:
     detail_grp.add_argument("--details", action="store_true", help="본문(업무내용)까지 상세 조회")
     detail_grp.add_argument("--no-details", action="store_true", help="목록 요약만 조회")
 
+    p_daou_draft = sub.add_parser(
+        "daouoffice-draft",
+        help="업무 이력 초안 생성 및 검증 (Dry-run, 실제 등록 안 함)",
+    )
+    draft_src = p_daou_draft.add_mutually_exclusive_group(required=True)
+    draft_src.add_argument("--json", dest="json_str", help="초안 항목 JSON 문자열")
+    draft_src.add_argument("--json-file", dest="json_file", help="초안 항목 JSON 파일 경로")
+
+    p_daou_submit = sub.add_parser(
+        "daouoffice-submit",
+        help="텔레그램 [승인/거절] 확인 후 저장된 초안을 다우오피스에 등록",
+    )
+    p_daou_submit.add_argument("draft_id", help="daouoffice-draft가 발급한 초안 ID")
+    p_daou_submit.add_argument("--timeout", type=int, default=300, help="텔레그램 승인 대기 시간(초)")
+
     return parser
 
 
@@ -432,6 +524,10 @@ def main(argv: list[str] | None = None) -> int:
             member_names=args.members,
             include_details=include_details,
         )
+    if args.command == "daouoffice-draft":
+        return cmd_daouoffice_draft(json_str=args.json_str, json_file=args.json_file)
+    if args.command == "daouoffice-submit":
+        return cmd_daouoffice_submit(draft_id=args.draft_id, timeout=args.timeout)
     return 1
 
 
