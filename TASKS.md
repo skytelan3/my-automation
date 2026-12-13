@@ -139,5 +139,6 @@
 - [x] Slack 어댑터 (`src/core/channels/slack.py` — Socket Mode + Block Kit 승인 버튼 + zero-trace Modal OTP, `cli.py slack-*` / `cli.py gateway --channels slack`) 구현
 - [x] `src/apps/daouoffice/worklog.py` 기존 일감 수정 기능 (`daouoffice_draft_update_worklog` + 승인 후 `PUT` 반영) 및 `profiles/worklog_guidelines.md` 표준 지침 연동
 - [x] 일간 보고 단일 원천 통일: `profiles/daily_report_guidelines.md`, `daouoffice_get_daily_report_context` / `cli.py daouoffice-daily-context` 구현 (팀원 실적·명일 계획·기존 보고서 Diff 업데이트)
+- [x] 일간 보고 고속 프로필(`daily` / `gemini-4-hydrogen-low`) 분리, 팀원 DM 조회 & 공용 Slack 채널(`DAILY_REPORT_SLACK_CHANNEL`) 자동 공유, SQLite 요청·토큰 이력 DB(`request_history.db`, `!이력`, `bot_usage_history`, `cli.py history`) 구현
 - [ ] Slack DM & 모달 실기기 E2E 검증 (`cli.py gateway --channels slack`)
 - [ ] 공통 `vault` + `channels` + `gateway` + `identity` 기반 위에 추가 사내 서비스(예: Redmine, Jenkins, 사내 포털 등) 앱 모듈 확장

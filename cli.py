@@ -24,9 +24,14 @@ from src.core.channels import (
     SlackChannelAdapter,
     TelegramChannelAdapter,
 )
-from src.core.channels.slack import SlackApiError, discover_slack_users
+from src.core.channels.slack import (
+    SlackApiError,
+    discover_slack_channels,
+    discover_slack_users,
+)
 from src.core.config import load_config
 from src.core.gateway import AgyCliBackend, AutomationGateway
+from src.core.history import RequestHistoryStore
 from src.core.identity import (
     ROLE_MASTER,
     ROLE_USER,
@@ -561,6 +566,41 @@ def cmd_slack_find_users(query: str | None = None) -> int:
     return 0
 
 
+def cmd_slack_channels(query: str | None = None) -> int:
+    """List accessible public/private Slack channels so operator can pick a channel ID."""
+    try:
+        cfg = load_config()
+        slack_cfg = GcpVaultService(cfg).get_slack_config()
+        info = discover_slack_channels(slack_cfg.bot_token, query=query)
+    except (FileNotFoundError, ValueError, SlackApiError) as exc:
+        print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False, indent=2))
+        return 1
+    print(json.dumps({"ok": True, **info}, ensure_ascii=False, indent=2))
+    return 0
+
+
+def cmd_history(
+    period: str = "week",
+    user_id: str | None = None,
+    profile_name: str | None = None,
+    limit: int = 20,
+) -> int:
+    """Query bot request and token usage history from local SQLite DB."""
+    try:
+        cfg = load_config()
+        report = RequestHistoryStore(cfg.history_db_path).query_history(
+            user_id=user_id,
+            period=period,
+            profile_name=profile_name,
+            limit=limit,
+        )
+    except (ValueError, RuntimeError) as exc:
+        print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False, indent=2))
+        return 1
+    print(json.dumps(report, ensure_ascii=False, indent=2))
+    return 0
+
+
 def cmd_slack_send(text: str, target_id: str | None = None) -> int:
     """Send a test Slack DM/channel message using slack-bot-config."""
     try:
@@ -935,6 +975,26 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_slack_users.add_argument("--query", default=None, help="이름/아이디 검색어")
 
+    p_slack_ch = sub.add_parser(
+        "slack-channels",
+        help="봇이 조회 가능한 Slack 공개/비공개 채널 목록 조회 (일간 보고 공용 채널 ID 확인용)",
+    )
+    p_slack_ch.add_argument("--query", default=None, help="채널명 검색어")
+
+    p_history = sub.add_parser(
+        "history",
+        help="로컬 SQLite DB(request_history.db)의 봇 요청·토큰 이력 조회",
+    )
+    p_history.add_argument(
+        "--period",
+        choices=["today", "yesterday", "week", "last_week", "month", "all"],
+        default="week",
+        help="조회 기간 (기본: week)",
+    )
+    p_history.add_argument("--user", default=None, help="특정 사용자 user_id 필터")
+    p_history.add_argument("--profile", default=None, help="특정 프로필명 필터")
+    p_history.add_argument("--limit", type=int, default=20, help="최근 건수 제한 (기본: 20)")
+
     p_slack_send = sub.add_parser("slack-send", help="Slack DM/채널 메시지 발송 테스트")
     p_slack_send.add_argument("text", help="발송할 메시지 내용")
     p_slack_send.add_argument("--target", default=None, help="대상 Slack user_id(U...) 또는 channel_id(D...)")
@@ -1101,6 +1161,15 @@ def main(argv: list[str] | None = None) -> int:
         )
     if args.command == "slack-find-users":
         return cmd_slack_find_users(query=args.query)
+    if args.command == "slack-channels":
+        return cmd_slack_channels(query=args.query)
+    if args.command == "history":
+        return cmd_history(
+            period=args.period,
+            user_id=args.user,
+            profile_name=args.profile,
+            limit=args.limit,
+        )
     if args.command == "slack-send":
         return cmd_slack_send(args.text, target_id=args.target)
     if args.command == "slack-approval":

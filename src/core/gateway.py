@@ -29,6 +29,7 @@ from src.core.channels.base import (
     IncomingOtpSubmission,
 )
 from src.core.config import AppConfig
+from src.core.history import RequestHistoryStore, estimate_tokens, format_history_summary
 from src.core.identity import (
     RequestContext,
     UserProfile,
@@ -57,6 +58,9 @@ _BUILTIN_COMMAND_ALIASES: dict[str, str] = {
     "profiles": "profile",
     "프로필": "profile",
     "모델": "profile",
+    "history": "history",
+    "이력": "history",
+    "사용량": "history",
 }
 
 
@@ -133,6 +137,10 @@ class BridgeTaskResult:
     duration_seconds: float | None = None
     error: str | None = None
     cancelled: bool = False
+    model: str | None = None
+    num_turns: int | None = None
+    usage: dict[str, int] | None = None
+    is_usage_estimated: bool = False
 
 
 def parse_agy_stream_line(line: str) -> dict[str, Any] | None:
@@ -155,19 +163,29 @@ def parse_agy_stream_line(line: str) -> dict[str, Any] | None:
         "event_type": event_type,
         "conversation_id": raw.get("conversation_id"),
     }
-    if event_type == "step_update":
+    if event_type == "init":
+        init_obj = raw.get("init") or {}
+        if isinstance(init_obj, dict) and init_obj.get("model"):
+            parsed["model"] = str(init_obj["model"])
+    elif event_type == "step_update":
         su = raw.get("step_update") or {}
         if isinstance(su, dict):
             parsed["step_type"] = su.get("step_type")
             parsed["state"] = su.get("state")
             parsed["text_delta"] = su.get("text_delta")
             parsed["duration_seconds"] = su.get("duration_seconds")
+            if isinstance(su.get("usage"), dict):
+                parsed["usage"] = su["usage"]
     elif event_type == "result":
         res = raw.get("result") or {}
         if isinstance(res, dict):
             parsed["status"] = res.get("status")
             parsed["response"] = res.get("response")
             parsed["duration_seconds"] = res.get("duration_seconds")
+            if isinstance(res.get("num_turns"), int):
+                parsed["num_turns"] = res["num_turns"]
+            if isinstance(res.get("usage"), dict):
+                parsed["usage"] = res["usage"]
     return parsed
 
 
@@ -302,6 +320,15 @@ class AgyCliBackend:
         duration_seconds: float | None = None
         last_step_label: str | None = None
         timed_out = False
+        reported_model: str | None = self.model or (profile.model if profile else None)
+        reported_turns: int | None = None
+        result_usage: dict[str, Any] | None = None
+        step_usages: list[dict[str, Any]] = []
+        effective_input_text = (
+            cmd[-1][len("--print=") :]
+            if cmd and str(cmd[-1]).startswith("--print=")
+            else prompt
+        )
 
         def _watchdog() -> None:
             nonlocal timed_out
@@ -330,6 +357,8 @@ class AgyCliBackend:
 
                 etype = event["event_type"]
                 if etype == "init":
+                    if event.get("model"):
+                        reported_model = str(event["model"])
                     if on_progress:
                         on_progress("🔄 에이전트 세션을 시작했습니다...")
                 elif etype == "step_update":
@@ -337,6 +366,8 @@ class AgyCliBackend:
                     state = str(event.get("state") or "")
                     if event.get("text_delta"):
                         delta_chunks.append(str(event["text_delta"]))
+                    if isinstance(event.get("usage"), dict):
+                        step_usages.append(event["usage"])
                     if state == "ACTIVE" and on_progress:
                         if step_type == "agent_response":
                             label = "✍️ 답변을 정리하고 있습니다..."
@@ -353,12 +384,28 @@ class AgyCliBackend:
                         final_response = str(event["response"])
                     if isinstance(event.get("duration_seconds"), (int, float)):
                         duration_seconds = float(event["duration_seconds"])
+                    if isinstance(event.get("num_turns"), int):
+                        reported_turns = int(event["num_turns"])
+                    if isinstance(event.get("usage"), dict):
+                        result_usage = event["usage"]
         finally:
             stderr_text = ""
             if proc.stderr is not None:
                 stderr_text = proc.stderr.read().strip()
             rc = proc.wait()
             watcher.join(timeout=1.0)
+
+        text_for_usage = (
+            final_response.strip()
+            if final_response and final_response.strip()
+            else "".join(delta_chunks).strip()
+        )
+        normalized_usage, is_estimated = self._resolve_usage(
+            result_usage=result_usage,
+            step_usages=step_usages,
+            input_text=effective_input_text,
+            output_text=text_for_usage,
+        )
 
         if cancel_event is not None and cancel_event.is_set():
             return BridgeTaskResult(
@@ -368,6 +415,10 @@ class AgyCliBackend:
                 duration_seconds=duration_seconds,
                 error="사용자가 작업을 취소했습니다.",
                 cancelled=True,
+                model=reported_model,
+                num_turns=reported_turns,
+                usage=normalized_usage,
+                is_usage_estimated=is_estimated,
             )
 
         if timed_out:
@@ -377,28 +428,95 @@ class AgyCliBackend:
                 conversation_id=active_conv_id,
                 duration_seconds=duration_seconds,
                 error=f"작업 시간({self.timeout_seconds}초)을 초과해 중단했습니다.",
+                model=reported_model,
+                num_turns=reported_turns,
+                usage=normalized_usage,
+                is_usage_estimated=is_estimated,
             )
 
-        text = (
-            final_response.strip()
-            if final_response and final_response.strip()
-            else "".join(delta_chunks).strip()
-        )
         if rc != 0 or (final_status and final_status not in {"SUCCESS", "OK"}):
             err_msg = stderr_text[:400] if stderr_text else f"agy 종료 코드 {rc} ({final_status or 'ERROR'})"
             return BridgeTaskResult(
                 ok=False,
-                response=text,
+                response=text_for_usage,
                 conversation_id=active_conv_id,
                 duration_seconds=duration_seconds,
                 error=err_msg,
+                model=reported_model,
+                num_turns=reported_turns,
+                usage=normalized_usage,
+                is_usage_estimated=is_estimated,
             )
 
         return BridgeTaskResult(
             ok=True,
-            response=text or "(응답 내용이 비어 있습니다.)",
+            response=text_for_usage or "(응답 내용이 비어 있습니다.)",
             conversation_id=active_conv_id,
             duration_seconds=duration_seconds,
+            model=reported_model,
+            num_turns=reported_turns,
+            usage=normalized_usage,
+            is_usage_estimated=is_estimated,
+        )
+
+    @staticmethod
+    def _resolve_usage(
+        *,
+        result_usage: dict[str, Any] | None,
+        step_usages: list[dict[str, Any]],
+        input_text: str,
+        output_text: str,
+    ) -> tuple[dict[str, int], bool]:
+        if isinstance(result_usage, dict) and any(
+            k in result_usage for k in ("total_tokens", "input_tokens", "output_tokens")
+        ):
+            in_tok = int(result_usage.get("input_tokens") or 0)
+            out_tok = int(result_usage.get("output_tokens") or 0)
+            think_tok = int(result_usage.get("thinking_tokens") or 0)
+            cache_tok = int(result_usage.get("cache_read_tokens") or 0)
+            tot_tok = int(result_usage.get("total_tokens") or (in_tok + out_tok))
+            return (
+                {
+                    "input_tokens": in_tok,
+                    "output_tokens": out_tok,
+                    "thinking_tokens": think_tok,
+                    "cache_read_tokens": cache_tok,
+                    "total_tokens": tot_tok,
+                },
+                False,
+            )
+        if step_usages:
+            in_tok = sum(int(u.get("input_tokens") or 0) for u in step_usages)
+            out_tok = sum(int(u.get("output_tokens") or 0) for u in step_usages)
+            think_tok = sum(int(u.get("thinking_tokens") or 0) for u in step_usages)
+            cache_tok = sum(int(u.get("cache_read_tokens") or 0) for u in step_usages)
+            tot_tok = sum(
+                int(u.get("total_tokens") or (int(u.get("input_tokens") or 0) + int(u.get("output_tokens") or 0)))
+                for u in step_usages
+            )
+            if tot_tok > 0 or in_tok > 0 or out_tok > 0:
+                return (
+                    {
+                        "input_tokens": in_tok,
+                        "output_tokens": out_tok,
+                        "thinking_tokens": think_tok,
+                        "cache_read_tokens": cache_tok,
+                        "total_tokens": tot_tok,
+                    },
+                    False,
+                )
+
+        est_in = estimate_tokens(input_text)
+        est_out = estimate_tokens(output_text)
+        return (
+            {
+                "input_tokens": est_in,
+                "output_tokens": est_out,
+                "thinking_tokens": 0,
+                "cache_read_tokens": 0,
+                "total_tokens": est_in + est_out,
+            },
+            True,
         )
 
 
@@ -428,6 +546,7 @@ class AutomationGateway:
         progress_interval_seconds: float = 5.0,
         max_concurrent_users: int = 4,
         profile_registry: AgentProfileRegistry | None = None,
+        history_store: RequestHistoryStore | None = None,
     ) -> None:
         self.cfg = cfg
         self.adapters: dict[str, ChannelAdapter] = {
@@ -440,6 +559,7 @@ class AutomationGateway:
         )
         self.broker = broker or InteractionBroker(cfg.app_state_dir("interaction_broker"))
         self.profile_registry = profile_registry or AgentProfileRegistry.from_config(cfg)
+        self.history = history_store or RequestHistoryStore(cfg.history_db_path)
         self.poll_timeout = poll_timeout
         self.progress_interval_seconds = progress_interval_seconds
         self._concurrency_sem = threading.Semaphore(max(1, int(max_concurrent_users)))
@@ -705,11 +825,14 @@ class AutomationGateway:
         lines.extend(
             [
                 f"• {p}profile : 에이전트·모델 프로필 조회/고정 ({p}profile <이름|auto>)",
+                f"• {p}history : 요청·토큰 이력 조회 ({p}이력 [오늘|주간|월간|전체]"
+                + (f" [user_id]" if ctx.is_master else "")
+                + ")",
                 f"• {p}new : 내 이전 대화 맥락 초기화 (새 대화 시작)",
                 f"• {p}cancel : 현재 실행 중인 내 작업 중단",
                 f"• {p}help : 도움말 보기",
-                f"• 1회성 모델 지정: {p}업무 <내용> (고속) · {p}보고 <내용> (고품질)",
-                "• 한글 별칭: !상태, !프로필, !새대화, !취소, !도움"
+                f"• 1회성 모델 지정: {p}업무 <내용> (고속) · {p}일간 <내용> (고속) · {p}보고 <내용> (고품질)",
+                "• 한글 별칭: !상태, !프로필, !이력, !새대화, !취소, !도움"
                 + (", !동기화" if ctx.is_master else ""),
             ]
         )
@@ -759,6 +882,64 @@ class AutomationGateway:
             f"• 기준 정보 캐시: {catalog_synced}"
         )
 
+    def _record_history_safe(self, **kwargs: Any) -> None:
+        try:
+            self.history.record(**kwargs)
+        except Exception as exc:
+            logger.debug("Best-effort history DB write failed: %s", exc)
+
+    def _handle_history_command(
+        self, adapter: ChannelAdapter, ctx: RequestContext, cmd: str
+    ) -> str:
+        target = ctx.reply_target or ""
+        parts = cmd.strip().split()[1:]
+        period = "week"
+        filter_uid: str | None = None
+        period_aliases = {
+            "today": "today",
+            "오늘": "today",
+            "yesterday": "yesterday",
+            "어제": "yesterday",
+            "week": "week",
+            "주간": "week",
+            "이번주": "week",
+            "last_week": "last_week",
+            "지난주": "last_week",
+            "month": "month",
+            "월간": "month",
+            "이번달": "month",
+            "all": "all",
+            "전체": "all",
+        }
+        for tok in parts:
+            low = tok.strip().lower()
+            if low in period_aliases:
+                period = period_aliases[low]
+            elif tok.strip():
+                filter_uid = tok.strip()
+
+        if not ctx.is_master:
+            if filter_uid and filter_uid != ctx.user_id:
+                self._best_effort_send(
+                    adapter,
+                    target,
+                    "⛔ 일반 사용자는 타인의 요청·토큰 이력을 조회할 수 없습니다.",
+                )
+                return "command_forbidden"
+            filter_uid = ctx.user_id
+
+        try:
+            report = self.history.query_history(
+                user_id=filter_uid,
+                period=period,
+                limit=10,
+            )
+            summary_text = format_history_summary(report, is_master=ctx.is_master)
+            adapter.send_long_message(summary_text, target_id=target)
+        except (ValueError, ChannelError, RuntimeError) as exc:
+            self._best_effort_send(adapter, target, f"⚠️ 이력 조회 실패: {exc}")
+        return "command_history"
+
     def _handle_builtin_command(
         self, adapter: ChannelAdapter, ctx: RequestContext, cmd: str
     ) -> str | None:
@@ -766,71 +947,77 @@ class AutomationGateway:
         if canonical is None:
             return None
         target = ctx.reply_target or ""
+        result_code: str | None = None
         if canonical == "help":
             self._best_effort_send(adapter, target, self._build_help_text(ctx))
-            return "command_help"
-        if canonical == "new":
+            result_code = "command_help"
+        elif canonical == "new":
             self.clear_all_conversations(ctx.user_id, ctx.channel)
             self._best_effort_send(
                 adapter, target, "🆕 새 대화를 시작합니다. (내 이전 맥락 초기화)"
             )
-            return "command_new"
-        if canonical == "status":
+            result_code = "command_new"
+        elif canonical == "status":
             self._best_effort_send(adapter, target, self._build_status_text(ctx))
-            return "command_status"
-        if canonical == "profile":
+            result_code = "command_status"
+        elif canonical == "history":
+            result_code = self._handle_history_command(adapter, ctx, cmd)
+        elif canonical == "profile":
             parts = cmd.strip().split(None, 1)
             arg = parts[1].strip() if len(parts) > 1 else ""
             if not arg:
                 self._best_effort_send(adapter, target, self._build_profile_text(ctx))
-                return "command_profile"
-            if arg.lower() in {"auto", "자동", "reset", "해제"}:
+                result_code = "command_profile"
+            elif arg.lower() in {"auto", "자동", "reset", "해제"}:
                 self.set_pinned_profile(ctx.user_id, None)
                 self._best_effort_send(
                     adapter,
                     target,
                     "🔄 에이전트 프로필을 자동 라우팅(`auto`)으로 전환했습니다.",
                 )
-                return "command_profile"
-            matched = self.profile_registry.get_profile(arg)
-            if matched is None:
-                avail = ", ".join(p.name for p in self.profile_registry.list_profiles())
-                self._best_effort_send(
-                    adapter,
-                    target,
-                    f"⚠️ 알 수 없는 프로필 '{arg}'입니다. 사용 가능: {avail}, auto",
-                )
-                return "command_profile"
-            self.set_pinned_profile(ctx.user_id, matched.name)
-            self._best_effort_send(
-                adapter,
-                target,
-                f"🎛️ 기본 프로필을 `{matched.name}` ({matched.display_name} · `{matched.model or 'CLI 기본값'}`)로 고정했습니다.",
-            )
-            return "command_profile"
-        if canonical == "sync":
+                result_code = "command_profile"
+            else:
+                matched = self.profile_registry.get_profile(arg)
+                if matched is None:
+                    avail = ", ".join(p.name for p in self.profile_registry.list_profiles())
+                    self._best_effort_send(
+                        adapter,
+                        target,
+                        f"⚠️ 알 수 없는 프로필 '{arg}'입니다. 사용 가능: {avail}, auto",
+                    )
+                    result_code = "command_profile"
+                else:
+                    self.set_pinned_profile(ctx.user_id, matched.name)
+                    self._best_effort_send(
+                        adapter,
+                        target,
+                        f"🎛️ 기본 프로필을 `{matched.name}` ({matched.display_name} · `{matched.model or 'CLI 기본값'}`)로 고정했습니다.",
+                    )
+                    result_code = "command_profile"
+        elif canonical == "sync":
             try:
                 require_master(ctx, "gateway.cmd.sync")
             except PermissionDeniedError:
                 self._best_effort_send(
                     adapter, target, "⛔ 이 명령은 관리자(master) 전용입니다."
                 )
-                return "command_forbidden"
-            try:
-                res = DaouOfficeWorklogService(self.cfg, context=ctx).sync_catalog()
-                counts = res.get("counts") or {}
-                self._best_effort_send(
-                    adapter,
-                    target,
-                    "✅ 다우오피스 기준 정보 동기화 완료\n"
-                    f"• DX파트: {counts.get('dx_members', 0)}명 | "
-                    f"업무구분: {counts.get('categories', 0)}개 | "
-                    f"유관부서 담당자: {counts.get('contacts', 0)}명",
-                )
-            except (DaouOfficeWorklogError, ValueError, RuntimeError) as exc:
-                self._best_effort_send(adapter, target, f"⚠️ 캐시 동기화 실패: {exc}")
-            return "command_sync"
-        if canonical == "cancel":
+                result_code = "command_forbidden"
+            else:
+                try:
+                    res = DaouOfficeWorklogService(self.cfg, context=ctx).sync_catalog()
+                    counts = res.get("counts") or {}
+                    self._best_effort_send(
+                        adapter,
+                        target,
+                        "✅ 다우오피스 기준 정보 동기화 완료\n"
+                        f"• DX파트: {counts.get('dx_members', 0)}명 | "
+                        f"업무구분: {counts.get('categories', 0)}개 | "
+                        f"유관부서 담당자: {counts.get('contacts', 0)}명",
+                    )
+                except (DaouOfficeWorklogError, ValueError, RuntimeError) as exc:
+                    self._best_effort_send(adapter, target, f"⚠️ 캐시 동기화 실패: {exc}")
+                result_code = "command_sync"
+        elif canonical == "cancel":
             state = self._get_or_create_worker_state(ctx.user_id)
             with state.lock:
                 cancel_ev = state.cancel_event
@@ -842,8 +1029,21 @@ class AutomationGateway:
                 )
             else:
                 self._best_effort_send(adapter, target, "현재 실행 중인 작업이 없습니다.")
-            return "command_cancel"
-        return None
+            result_code = "command_cancel"
+
+        if result_code is not None:
+            self._record_history_safe(
+                channel=ctx.channel,
+                user_id=ctx.user_id,
+                display_name=ctx.display_name,
+                role=ctx.role,
+                event_kind="builtin_command",
+                command_name=canonical,
+                prompt=cmd,
+                status="forbidden" if result_code == "command_forbidden" else "success",
+                is_estimated=False,
+            )
+        return result_code
 
     def _handle_otp_submission(
         self, adapter: ChannelAdapter, event: IncomingOtpSubmission
@@ -1063,6 +1263,50 @@ class AutomationGateway:
                 if isinstance(result.duration_seconds, (int, float))
                 else ""
             )
+            usage = result.usage if isinstance(result.usage, dict) else None
+            if usage is not None:
+                in_tok = int(usage.get("input_tokens") or 0)
+                out_tok = int(usage.get("output_tokens") or 0)
+                think_tok = int(usage.get("thinking_tokens") or 0)
+                cache_tok = int(usage.get("cache_read_tokens") or 0)
+                tot_tok = int(usage.get("total_tokens") or (in_tok + out_tok))
+                is_est = bool(result.is_usage_estimated)
+            else:
+                in_tok = estimate_tokens(prompt)
+                out_tok = estimate_tokens(result.response)
+                think_tok = 0
+                cache_tok = 0
+                tot_tok = in_tok + out_tok
+                is_est = True
+
+            task_status = (
+                "cancelled"
+                if result.cancelled
+                else ("success" if result.ok else "error")
+            )
+            self._record_history_safe(
+                channel=ctx.channel,
+                user_id=ctx.user_id,
+                display_name=ctx.display_name,
+                role=ctx.role,
+                event_kind="agent",
+                prompt=prompt,
+                profile_name=profile_key,
+                model=result.model or effective_model,
+                conversation_id=result.conversation_id or conv_id,
+                status=task_status,
+                duration_seconds=result.duration_seconds,
+                num_turns=result.num_turns,
+                input_tokens=in_tok,
+                output_tokens=out_tok,
+                thinking_tokens=think_tok,
+                cache_read_tokens=cache_tok,
+                total_tokens=tot_tok,
+                is_estimated=is_est,
+                response_preview=result.response,
+                error=result.error,
+            )
+
             if result.cancelled:
                 adapter.edit_message(target, status_msg_id, "🛑 작업이 취소되었습니다.")
                 return
@@ -1077,6 +1321,22 @@ class AutomationGateway:
                 adapter.send_long_message(err_body, target_id=target)
         except Exception as exc:
             logger.exception("Gateway task execution failed for user %s", ctx.user_id)
+            self._record_history_safe(
+                channel=ctx.channel,
+                user_id=ctx.user_id,
+                display_name=ctx.display_name,
+                role=ctx.role,
+                event_kind="agent",
+                prompt=prompt,
+                profile_name=profile_key,
+                model=effective_model,
+                status="error",
+                input_tokens=estimate_tokens(prompt),
+                output_tokens=0,
+                total_tokens=estimate_tokens(prompt),
+                is_estimated=True,
+                error=str(exc),
+            )
             adapter.edit_message(target, status_msg_id, "⚠️ 내부 오류 발생")
             self._best_effort_send(adapter, target or "", f"⚠️ 처리 중 예외가 발생했습니다: {exc}")
         finally:

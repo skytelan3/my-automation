@@ -51,11 +51,13 @@ class SlackConfig:
     bot_token: str
     app_token: str
     master_user_id: str | None = None
+    daily_report_channel_id: str | None = None
 
     def __repr__(self) -> str:
         return (
             "SlackConfig(bot_token='***', app_token='***', "
-            f"master_user_id={self.master_user_id!r})"
+            f"master_user_id={self.master_user_id!r}, "
+            f"daily_report_channel_id={self.daily_report_channel_id!r})"
         )
 
 
@@ -206,10 +208,17 @@ class GcpVaultService:
             if raw_master is not None and str(raw_master).strip()
             else None
         )
+        raw_daily_ch = data.get("daily_report_channel_id")
+        daily_report_channel_id = (
+            str(raw_daily_ch).strip()
+            if raw_daily_ch is not None and str(raw_daily_ch).strip()
+            else None
+        )
         return SlackConfig(
             bot_token=bot_token,
             app_token=app_token,
             master_user_id=master_user_id,
+            daily_report_channel_id=daily_report_channel_id,
         )
 
     def health_check(self, secret_names: list[str] | None = None) -> VaultHealthResult:

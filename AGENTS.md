@@ -26,11 +26,17 @@
    - 유관 부서 협업 업무(`유관 부서 협업 검증`)에서 요청 담당자가 언급되면 `daouoffice_get_catalog(section="contacts", query=...)`로 담당자를 조회해 `requester_names`에 전달하세요.
    - 여러 건이 한 번에 입력되면 한 번의 `daouoffice_draft_worklog` 호출에 묶어 초안을 생성하세요.
    - 기존 일감 수정 요청 시 `daouoffice_get_team_worklogs`로 `doc_id`를 조회한 뒤 `daouoffice_draft_update_worklog(doc_id, updates)`로 수정 초안을 생성하세요.
-3. **`[계획]` 일간 보고 작성 · 사후 업데이트 규칙**:
-   - 일간 보고 작성 또는 업데이트 요청 시 먼저 `daouoffice_get_daily_report_context`를 호출해 당일 팀원 진행 업무, 명일 계획(`planned_next_items`), 미등록자, 기존 일간 보고 문서(`existing_daily_reports`)를 한 번에 조회하고 `profiles/daily_report_guidelines.md`를 따릅니다.
+3. **`[계획]` 일간 보고 작성 · 조회 · 사후 업데이트 규칙**:
+   - 일간 보고 작성, 조회, 또는 업데이트 요청 시 먼저 `daouoffice_get_daily_report_context`를 호출하고 `profiles/daily_report_guidelines.md`를 따릅니다.
+   - 일반 팀원(`user`)이 일간 보고 조회를 요청하면 `existing_daily_reports`의 내용과 원문 링크를 안내합니다(미등록 시 안내 후 당일 진행 요약 제공).
    - 기존 일간 보고 문서가 있으면 팀장 수동 문구·이슈 섹션을 보존하고 추가·변경된 팀원 실적/계획만 반영해 `daouoffice_draft_update_worklog`로 수정 초안을 생성합니다.
+   - `DAILY_REPORT_SLACK_CHANNEL`이 설정되어 있으면 승인 완료 시 지정된 Slack 공용 채널에도 자동 공유됩니다.
    - 제목에는 `[계획]` 접두어를 붙입니다(`is_plan=True` 또는 `planned_next_items` 전달 시 자동 부여).
    - 하단 `명일 업무 진행 계획` 표(`planned_next_items`)에는 **작성자 본인 담당 예정 업무만** 기입합니다.
 4. **승인 없는 직접 저장 금지**:
    - 반드시 `daouoffice_draft_worklog` 또는 `daouoffice_draft_update_worklog`로 초안을 생성하고 `daouoffice_submit_worklog(draft_id)`를 호출해 **요청자의 현재 채널에서 `[✅ 승인]`**을 받은 뒤에만 등록·수정하세요.
    - `진행중` 상태인데 진행률(`%`)이 비어 있거나 하위 구분이 모호하면 초안 단계의 주의사항(`warnings`)과 함께 사용자에게 알려주세요.
+
+## 4. 요청 및 토큰 사용 이력 조회
+- 게이트웨이의 모든 명령과 AI 요청은 로컬 SQLite DB(`request_history.db`)에 실측 토큰(또는 추정치)과 함께 저장됩니다.
+- 사용자가 이력/사용량을 물어보면 `bot_usage_history` 도구를 호출하세요(`user` 역할은 본인 이력만 조회 가능).

@@ -1,15 +1,21 @@
-# DX파트 일간 업무 보고 작성 · 점진적 업데이트 지침 (`report` 프로필 전용)
+# DX파트 일간 업무 보고 작성 · 조회 · 점진적 업데이트 지침 (`daily` / `report` 프로필)
 
-이 문서는 다우오피스에 등록된 팀원 전체 업무 이력을 **단일 원천(Single Source of Truth)**으로 삼아 팀장(`[계획] 일간 업무 보고`) 문서를 최초 작성하거나, 이후 추가·수정된 팀원 업무를 반영해 기존 일간 보고서를 **점진적으로 업데이트**할 때 따르는 표준 지침입니다.
+이 문서는 다우오피스에 등록된 팀원 전체 업무 이력을 **단일 원천(Single Source of Truth)**으로 삼아 팀장(`[계획] 일간 업무 보고`) 문서를 최초 작성·업데이트하거나, 팀원이 일간 보고를 조회할 때 따르는 표준 지침입니다.
 
 ---
 
 ## 1. 역할 분리 및 데이터 수집
 
-- **개인 (`user`)**: 본인 당일 진행 업무(모듈별 `%`, 지연 사유, 건수 포함)와 본인의 명일 예정 업무(`planned_next_items`)만 등록합니다.
-- **팀장 (`master`)**: 일간 보고 작성 또는 업데이트 요청을 받으면 **반드시 `daouoffice_get_daily_report_context(reference_date=...)`를 먼저 호출**합니다.
+- **개인 (`user`) — 일일 업무 등록 & 일간 보고 조회**:
+  - 본인 당일 진행 업무(모듈별 `%`, 지연 사유, 건수 포함)와 본인의 명일 예정 업무(`planned_next_items`)를 등록합니다.
+  - **"오늘 일간 보고 보여줘" 등 일간 보고 조회 요청**을 받으면 `daouoffice_get_daily_report_context(reference_date=...)`를 호출합니다:
+    - `existing_daily_reports`가 존재하면 날짜, 제목, 다우오피스 링크 및 `[진행 업무]`·`[예정 업무]`·`[이슈]` 본문 전체를 읽기 쉽게 전달합니다.
+    - 아직 팀장 일간 보고가 등록되지 않았으면 *"금일 일간 보고가 아직 등록되지 않았습니다"*를 먼저 안내하고, 필요 시 현재까지 등록된 팀원별 진행 현황 요약을 함께 제공합니다.
+- **팀장 (`master`) — 일간 보고 작성 · 사후 업데이트 · 공용 채널 공유**:
+  - 일간 보고 작성 또는 업데이트 요청을 받으면 **반드시 `daouoffice_get_daily_report_context(reference_date=...)`를 먼저 호출**합니다.
   - `mode_suggestion == "create"`: 당일 일간 보고 문서가 아직 없으므로 `daouoffice_draft_worklog` → `daouoffice_submit_worklog`로 최초 생성합니다.
   - `mode_suggestion == "update"`: 당일 `existing_daily_reports`가 이미 존재하므로 `daouoffice_draft_update_worklog(doc_id, updates)` → `daouoffice_submit_worklog`로 기존 문서를 안전하게 수정합니다.
+  - `DAILY_REPORT_SLACK_CHANNEL`(또는 Vault `daily_report_channel_id`)이 설정되어 있으면, `daouoffice_submit_worklog` 승인 완료 시 지정된 Slack 공용 채널에도 자동으로 공유됩니다.
 
 ---
 

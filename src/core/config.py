@@ -41,11 +41,17 @@ class AppConfig:
     daouoffice_secret_name: str
     daouoffice_login_url: str
     slack_secret_name: str = DEFAULT_SLACK_SECRET_NAME
+    daily_report_slack_channel: str | None = None
 
     @property
     def users_registry_path(self) -> Path:
         """Return path to local non-synced users.json registry."""
         return self.runtime_dir / "users.json"
+
+    @property
+    def history_db_path(self) -> Path:
+        """Return path to local non-synced SQLite request & token history DB."""
+        return self.state_dir / "request_history.db"
 
     @property
     def default_profiles_path(self) -> Path:
@@ -117,4 +123,5 @@ def load_config(runtime_dir: Path | None = None) -> AppConfig:
             "DAOUOFFICE_LOGIN_URL", DEFAULT_DAOUOFFICE_LOGIN_URL
         ),
         slack_secret_name=_setting("SLACK_SECRET_NAME", DEFAULT_SLACK_SECRET_NAME),
+        daily_report_slack_channel=_setting("DAILY_REPORT_SLACK_CHANNEL") or None,
     )

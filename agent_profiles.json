@@ -33,9 +33,39 @@
       ],
       "extra_instructions": "업무 이력 등록·수정·조회 전용 고속 모드입니다. 위 지침을 엄격히 준수하여 부분 진행 건은 진행중+progress(%)로, 지연 사유는 1줄로, 명일 계획은 planned_next_items(목표 % 포함)에 담아 daouoffice_get_catalog → daouoffice_draft_worklog(또는 daouoffice_draft_update_worklog) → daouoffice_submit_worklog 절차를 즉시 수행하세요."
     },
+    "daily": {
+      "display_name": "일간 보고 (고속)",
+      "description": "일간 [계획] 보고 작성·업데이트 및 일간 보고서 조회 전용 고속 경량 모델",
+      "model": "gemini-4-hydrogen-low",
+      "effort": null,
+      "agent": null,
+      "priority": 25,
+      "allowed_permissions": [
+        "mcp(my-automation/*)"
+      ],
+      "aliases": [
+        "daily",
+        "일간",
+        "일간보고"
+      ],
+      "auto_match_keywords": [
+        "일간 보고",
+        "일간보고",
+        "일간 업무 보고",
+        "일간보고 업데이트",
+        "일간 보고 업데이트",
+        "명일 계획"
+      ],
+      "instructions_files": [
+        "profiles/worklog_guidelines.md",
+        "profiles/daily_report_guidelines.md",
+        "local:state/daouoffice/worklog_playbook.md"
+      ],
+      "extra_instructions": "일간 보고 전용 고속 모드입니다. 먼저 daouoffice_get_daily_report_context를 호출하고 profiles/daily_report_guidelines.md를 따르세요. 일반 팀원(user)이 조회만 요청한 경우 existing_daily_reports를 깔끔히 안내하고, 팀장(master)이 생성·업데이트를 요청한 경우 기존 보고서 보존·Diff 규칙을 적용해 daouoffice_draft_worklog 또는 daouoffice_draft_update_worklog → daouoffice_submit_worklog로 진행하세요."
+    },
     "report": {
-      "display_name": "보고서·분석 (고품질)",
-      "description": "일간 [계획] 보고 작성, 주간·월간 팀 업무 집계 및 심층 분석용 모델",
+      "display_name": "주간·월간 보고 (고품질)",
+      "description": "주간·월간 팀 업무 집계 및 심층 분석용 고품질 모델",
       "model": "gemini-4-neon-medium",
       "effort": null,
       "agent": null,
@@ -50,12 +80,6 @@
         "보고"
       ],
       "auto_match_keywords": [
-        "일간 보고",
-        "일간보고",
-        "일간 업무 보고",
-        "일간보고 업데이트",
-        "일간 보고 업데이트",
-        "명일 계획",
         "주간 업무",
         "주간업무",
         "월간 업무",
@@ -69,7 +93,7 @@
         "profiles/daily_report_guidelines.md",
         "local:state/daouoffice/worklog_playbook.md"
       ],
-      "extra_instructions": "보고서·분석 모드입니다. 일간 [계획] 보고서 생성 또는 업데이트 시 먼저 daouoffice_get_daily_report_context를 호출하고 profiles/daily_report_guidelines.md 지침을 따르세요. 기존 일간 보고 문서가 있으면 팀장 수동 문구·이슈를 보존하며 변경·추가분만 반영해 daouoffice_draft_update_worklog → daouoffice_submit_worklog로 진행하세요."
+      "extra_instructions": "주간·월간 보고 및 심층 분석 모드입니다. 팀원별 업무 시간, 카테고리 분포, 미작성자 및 핵심 이슈를 구조화해 정리하세요."
     },
     "default": {
       "display_name": "기본 에이전트",

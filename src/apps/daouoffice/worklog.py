@@ -302,11 +302,13 @@ class DaouOfficeWorklogService:
         channel: Any | None = None,
         channel_factory: Callable[[], Any] | None = None,
         context: RequestContext | None = None,
+        broadcast_sender: Callable[[str, str], Any] | None = None,
     ) -> None:
         self.cfg = cfg or load_config()
         self._injected_client = api_client
         self.applet_id = applet_id
         self.context = context
+        self._broadcast_sender = broadcast_sender
         self._channel = channel if channel is not None else telegram
         if channel_factory is not None:
             self._channel_factory = channel_factory
@@ -1584,6 +1586,66 @@ class DaouOfficeWorklogService:
             "telegram_preview": preview,
         }
 
+    def _resolve_daily_report_slack_channel(self) -> str | None:
+        env_ch = (getattr(self.cfg, "daily_report_slack_channel", None) or "").strip()
+        if env_ch:
+            return env_ch
+        try:
+            from src.core.vault import GcpVaultService
+
+            slack_cfg = GcpVaultService(self.cfg).get_slack_config()
+            vault_ch = (getattr(slack_cfg, "daily_report_channel_id", None) or "").strip()
+            return vault_ch or None
+        except (FileNotFoundError, ValueError, RuntimeError):
+            return None
+
+    @staticmethod
+    def _format_daily_report_share_message(
+        action: str,
+        doc_summary: dict[str, Any],
+        doc_url: str | None,
+    ) -> str:
+        work_date = str(doc_summary.get("date") or doc_summary.get("work_date") or "").strip() or "-"
+        header_tag = " · 업데이트" if action == "update" else ""
+        title = str(doc_summary.get("title") or "일간 업무 보고").strip()
+        body = str(doc_summary.get("content") or "").strip()
+        parts = [f"📋 *[DX파트 일간 업무 보고{header_tag}]* ({work_date}) — {title}"]
+        if body:
+            parts.append("")
+            parts.append(body)
+        if doc_url:
+            parts.append("")
+            parts.append(f"🔗 다우오피스 원문: {doc_url}")
+        return "\n".join(parts)
+
+    def _maybe_broadcast_daily_report(
+        self,
+        *,
+        action: str,
+        doc_summary: dict[str, Any],
+        doc_url: str | None,
+    ) -> dict[str, Any] | None:
+        if not _is_daily_report_doc(doc_summary):
+            return None
+        channel_id = self._resolve_daily_report_slack_channel()
+        if not channel_id:
+            return None
+
+        message = self._format_daily_report_share_message(action, doc_summary, doc_url)
+        try:
+            if self._broadcast_sender is not None:
+                self._broadcast_sender(channel_id, message)
+            else:
+                from src.core.channels.slack import SlackChannelAdapter
+
+                SlackChannelAdapter.from_vault(self.cfg).send_long_message(
+                    message, target_id=channel_id
+                )
+            return {"shared": True, "channel_id": channel_id}
+        except (ChannelError, ValueError, FileNotFoundError, RuntimeError) as exc:
+            logger.warning("Daily report Slack broadcast failed (%s): %s", channel_id, exc)
+            return {"shared": False, "channel_id": channel_id, "error": str(exc)}
+
     def submit_worklog_draft(
         self,
         draft_id: str,
@@ -1663,14 +1725,22 @@ class DaouOfficeWorklogService:
                 }
             ]
             self._save_drafts(drafts)
+            share_info = self._maybe_broadcast_daily_report(
+                action="update",
+                doc_summary=draft.get("after") or {},
+                doc_url=doc_url,
+            )
             try:
-                channel.send_message(
+                done_msg = (
                     f"✅ 다우오피스 업무 이력 수정 완료 ({draft_id})\n"
                     f"• 문서: {draft.get('title') or target_doc_id} ({target_doc_id})"
                 )
+                if share_info and share_info.get("shared"):
+                    done_msg += f"\n📢 공용 Slack 채널({share_info['channel_id']})에도 공유 완료"
+                channel.send_message(done_msg)
             except ChannelError as exc:
                 logger.debug("Best-effort update notification failed: %s", exc)
-            return {
+            resp_out: dict[str, Any] = {
                 "ok": True,
                 "approved": True,
                 "decision": "approved",
@@ -1680,6 +1750,9 @@ class DaouOfficeWorklogService:
                 "doc_url": doc_url,
                 "changes": draft.get("changes") or [],
             }
+            if share_info is not None:
+                resp_out["daily_report_share"] = share_info
+            return resp_out
 
         created_docs: list[dict[str, Any]] = []
         errors: list[str] = []
@@ -1718,15 +1791,37 @@ class DaouOfficeWorklogService:
         self._save_drafts(drafts)
 
         if created_docs:
+            daily_share_info: dict[str, Any] | None = None
+            summaries_list = draft.get("summaries") or []
+            payloads_list = draft.get("payloads") or []
+            for idx, created in enumerate(created_docs):
+                if idx < len(summaries_list) and idx < len(payloads_list):
+                    raw_vals = payloads_list[idx].get("values") or {}
+                    doc_summary = {
+                        **summaries_list[idx],
+                        "content": raw_vals.get(FIELD_CONTENT) or summaries_list[idx].get("content"),
+                    }
+                    shared_res = self._maybe_broadcast_daily_report(
+                        action="create",
+                        doc_summary=doc_summary,
+                        doc_url=created.get("doc_url"),
+                    )
+                    if shared_res is not None:
+                        daily_share_info = shared_res
+
             try:
                 msg = f"✅ 다우오피스 업무 이력 {len(created_docs)}건 등록 완료 ({draft_id})"
+                if daily_share_info and daily_share_info.get("shared"):
+                    msg += f"\n📢 공용 Slack 채널({daily_share_info['channel_id']})에도 공유 완료"
                 if errors:
                     msg += f"\n⚠️ 실패 {len(errors)}건: " + "; ".join(errors)
                 channel.send_message(msg)
             except ChannelError as exc:
                 logger.debug("Best-effort completion notification failed: %s", exc)
+        else:
+            daily_share_info = None
 
-        return {
+        result_payload: dict[str, Any] = {
             "ok": len(errors) == 0,
             "approved": True,
             "decision": "approved",
@@ -1735,3 +1830,6 @@ class DaouOfficeWorklogService:
             "created_docs": created_docs,
             "errors": errors,
         }
+        if daily_share_info is not None:
+            result_payload["daily_report_share"] = daily_share_info
+        return result_payload

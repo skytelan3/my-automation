@@ -263,6 +263,70 @@ def discover_slack_users(
     }
 
 
+def discover_slack_channels(
+    bot_token: str,
+    query: str | None = None,
+    web_client: Any | None = None,
+) -> dict[str, Any]:
+    """List accessible public/private Slack channels so operator can pick a daily-report channel ID."""
+    token = bot_token.strip()
+    if not token:
+        raise ValueError("bot_token must not be empty.")
+
+    if web_client is None:
+        from slack_sdk.web import WebClient
+
+        client = WebClient(token=token)
+    else:
+        client = web_client
+
+    channels: list[dict[str, Any]] = []
+    cursor: str | None = None
+    norm_query = (query or "").strip().lower()
+
+    while True:
+        try:
+            kwargs: dict[str, Any] = {
+                "types": "public_channel,private_channel",
+                "exclude_archived": True,
+                "limit": 200,
+            }
+            if cursor:
+                kwargs["cursor"] = cursor
+            resp = client.conversations_list(**kwargs)
+        except Exception as exc:
+            raise SlackApiError(
+                f"Slack conversations.list failed: {_sanitize_slack_tokens(str(exc), bot_token=token)}"
+            ) from None
+
+        for ch in resp.get("channels") or []:
+            if not isinstance(ch, dict):
+                continue
+            cid = str(ch.get("id") or "").strip()
+            name = str(ch.get("name") or "").strip()
+            if not cid:
+                continue
+            if norm_query and norm_query not in f"{cid} {name}".lower():
+                continue
+            channels.append(
+                {
+                    "id": cid,
+                    "name": name,
+                    "is_private": bool(ch.get("is_private")),
+                    "is_member": bool(ch.get("is_member")),
+                    "num_members": ch.get("num_members"),
+                }
+            )
+
+        cursor = str(
+            ((resp.get("response_metadata") or {}).get("next_cursor") or "")
+        ).strip()
+        if not cursor:
+            break
+
+    return {"channels": channels}
+
+
 class SlackChannelAdapter:
     """Bidirectional Slack Socket Mode adapter implementing ChannelAdapter."""
 

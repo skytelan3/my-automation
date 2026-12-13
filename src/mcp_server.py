@@ -22,6 +22,7 @@ from src.apps.daouoffice import (  # noqa: E402
 from src.core.authz import PermissionDeniedError, require_master  # noqa: E402
 from src.core.channels import ChannelError, ChannelRouter  # noqa: E402
 from src.core.config import AppConfig, load_config  # noqa: E402
+from src.core.history import RequestHistoryStore  # noqa: E402
 from src.core.identity import RequestContext, UserRegistry  # noqa: E402
 from src.core.vault import GcpVaultService  # noqa: E402
 
@@ -50,6 +51,36 @@ def user_whoami() -> dict[str, Any]:
         return {"ok": True, **ctx.to_safe_dict()}
     except (PermissionError, ValueError) as exc:
         return {"ok": False, "error": str(exc), "permission_denied": isinstance(exc, PermissionError)}
+
+
+@mcp.tool()
+def bot_usage_history(
+    period: str = "week",
+    user_id: str | None = None,
+    profile_name: str | None = None,
+    limit: int = 20,
+) -> dict[str, Any]:
+    """Query bot request and token usage history from SQLite DB (non-master users are locked to own user_id)."""
+    try:
+        cfg = load_config()
+        ctx = _current_context(cfg)
+        cleaned_uid = user_id.strip() if user_id and user_id.strip() else None
+        if not ctx.is_master:
+            if cleaned_uid is not None and cleaned_uid != ctx.user_id:
+                raise PermissionDeniedError(
+                    "일반 사용자는 본인 요청·토큰 이력만 조회할 수 있습니다."
+                )
+            cleaned_uid = ctx.user_id
+        return RequestHistoryStore(cfg.history_db_path).query_history(
+            user_id=cleaned_uid,
+            period=period,
+            profile_name=profile_name,
+            limit=limit,
+        )
+    except PermissionDeniedError as exc:
+        return {"ok": False, "error": str(exc), "permission_denied": True}
+    except (PermissionError, ValueError, RuntimeError) as exc:
+        return {"ok": False, "error": str(exc)}
 
 
 @mcp.tool()
