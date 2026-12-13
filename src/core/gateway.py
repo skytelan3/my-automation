@@ -559,7 +559,7 @@ class AutomationGateway:
         broker: InteractionBroker | None = None,
         poll_timeout: int = 20,
         progress_interval_seconds: float = 5.0,
-        max_concurrent_users: int = 4,
+        max_concurrent_users: int | None = None,
         profile_registry: AgentProfileRegistry | None = None,
         history_store: RequestHistoryStore | None = None,
     ) -> None:
@@ -577,7 +577,13 @@ class AutomationGateway:
         self.history = history_store or RequestHistoryStore(cfg.history_db_path)
         self.poll_timeout = poll_timeout
         self.progress_interval_seconds = progress_interval_seconds
-        self._concurrency_sem = threading.Semaphore(max(1, int(max_concurrent_users)))
+        if max_concurrent_users is None:
+            enabled_users = len(self.registry.list_users(include_disabled=False))
+            resolved_slots = max(2, enabled_users * 2)
+        else:
+            resolved_slots = max(1, int(max_concurrent_users))
+        self.max_concurrent_users = resolved_slots
+        self._concurrency_sem = threading.Semaphore(resolved_slots)
 
         self._workers_lock = threading.Lock()
         self._user_workers: dict[str, _UserWorkerState] = {}

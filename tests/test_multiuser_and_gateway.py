@@ -1130,3 +1130,58 @@ def test_agy_cli_backend_resolves_gemini_bin_fallback(
 
     backend = AgyCliBackend(tmp_path)
     assert backend._resolve_executable() == str(agy_exe)
+
+
+def test_gateway_default_concurrency_slots_double_enabled_users(tmp_path: Path) -> None:
+    cfg = _make_cfg(tmp_path)
+    reg = UserRegistry(cfg.users_registry_path)
+    for uid, role, enabled in [
+        ("master", ROLE_MASTER, True),
+        ("u1", ROLE_USER, True),
+        ("u2", ROLE_USER, True),
+        ("u3_off", ROLE_USER, False),
+    ]:
+        reg.upsert_user(
+            UserProfile(
+                user_id=uid,
+                display_name=uid,
+                role=role,
+                channels={"telegram": uid},
+                default_channel="telegram",
+                enabled=enabled,
+            )
+        )
+
+    gw_default = AutomationGateway(
+        cfg=cfg,
+        adapters={"telegram": _MemoryAdapter()},
+        backend=object(),
+        registry=reg,
+    )
+    assert gw_default.max_concurrent_users == 6
+
+    gw_explicit = AutomationGateway(
+        cfg=cfg,
+        adapters={"telegram": _MemoryAdapter()},
+        backend=object(),
+        registry=reg,
+        max_concurrent_users=5,
+    )
+    assert gw_explicit.max_concurrent_users == 5
+
+    empty_reg = UserRegistry(
+        tmp_path / "empty_users.json",
+        fallback_master=UserProfile(
+            user_id="disabled_master",
+            display_name="Off",
+            role=ROLE_MASTER,
+            enabled=False,
+        ),
+    )
+    gw_floor = AutomationGateway(
+        cfg=cfg,
+        adapters={"telegram": _MemoryAdapter()},
+        backend=object(),
+        registry=empty_reg,
+    )
+    assert gw_floor.max_concurrent_users == 2

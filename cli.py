@@ -748,16 +748,6 @@ def cmd_gateway(
     profiles_summary = ", ".join(
         f"{p.name}={model or p.model or 'CLI기본'}" for p in profile_reg.list_profiles()
     )
-    print(
-        f"[my-automation] AutomationGateway를 시작합니다.\n"
-        f"  - workspace : {cfg.project_dir}\n"
-        f"  - agy cli   : {exe} (mode={mode})\n"
-        f"  - channels  : {', '.join(adapters.keys())}\n"
-        f"  - users     : {users_count}명 ({cfg.users_registry_path})\n"
-        f"  - profiles  : {profiles_summary}\n"
-        f"  - broker    : {broker.broker_dir}\n"
-        "종료하려면 Ctrl+C 를 누르세요."
-    )
     gw = AutomationGateway(
         cfg=cfg,
         adapters=adapters,
@@ -766,6 +756,16 @@ def cmd_gateway(
         broker=broker,
         poll_timeout=poll_timeout,
         profile_registry=profile_reg,
+    )
+    print(
+        f"[my-automation] AutomationGateway를 시작합니다.\n"
+        f"  - workspace : {cfg.project_dir}\n"
+        f"  - agy cli   : {exe} (mode={mode})\n"
+        f"  - channels  : {', '.join(adapters.keys())}\n"
+        f"  - users     : {users_count}명 / 동시 슬롯: {gw.max_concurrent_users} ({cfg.users_registry_path})\n"
+        f"  - profiles  : {profiles_summary}\n"
+        f"  - broker    : {broker.broker_dir}\n"
+        "종료하려면 Ctrl+C 를 누르세요."
     )
     gw.run_forever()
     return 0
