@@ -47,6 +47,16 @@ class AppConfig:
         """Return path to local non-synced users.json registry."""
         return self.runtime_dir / "users.json"
 
+    @property
+    def default_profiles_path(self) -> Path:
+        """Return path to repo-level pre-defined agent_profiles.json."""
+        return self.project_dir / "agent_profiles.json"
+
+    @property
+    def override_profiles_path(self) -> Path:
+        """Return path to optional machine-local agent_profiles.json override."""
+        return self.runtime_dir / "agent_profiles.json"
+
     def app_state_dir(self, app_name: str) -> Path:
         """Return isolated runtime state directory for a specific app module."""
         cleaned = app_name.strip().replace("\\", "/").strip("/")

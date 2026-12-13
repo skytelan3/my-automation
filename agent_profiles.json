@@ -1,0 +1,79 @@
+{
+  "version": 1,
+  "profiles": {
+    "worklog": {
+      "display_name": "업무이력 (고속)",
+      "description": "다우오피스 업무 이력 등록·초안 생성 및 단순 조회용 고속 경량 모델",
+      "model": "gemini-4-hydrogen-low",
+      "effort": null,
+      "agent": null,
+      "priority": 10,
+      "allowed_permissions": [
+        "mcp(my-automation/*)"
+      ],
+      "aliases": [
+        "worklog",
+        "wl",
+        "업무",
+        "등록"
+      ],
+      "auto_match_keywords": [
+        "업무 이력",
+        "업무이력",
+        "이력 등록",
+        "업무 등록",
+        "일감 이관",
+        "유관 부서",
+        "카탈로그",
+        "초안"
+      ],
+      "extra_instructions": "업무 이력 등록·조회 전용 고속 모드입니다. 불필요한 설명을 줄이고 daouoffice_get_catalog → daouoffice_draft_worklog → daouoffice_submit_worklog 절차를 즉시 수행하세요."
+    },
+    "report": {
+      "display_name": "보고서·분석 (고품질)",
+      "description": "일간 [계획] 보고 작성, 주간·월간 팀 업무 집계 및 심층 분석용 모델",
+      "model": "gemini-4-neon-medium",
+      "effort": null,
+      "agent": null,
+      "priority": 20,
+      "allowed_permissions": [
+        "mcp(my-automation/*)"
+      ],
+      "aliases": [
+        "report",
+        "pro",
+        "분석",
+        "보고"
+      ],
+      "auto_match_keywords": [
+        "일간 보고",
+        "일간보고",
+        "주간 업무",
+        "주간업무",
+        "월간 업무",
+        "월간업무",
+        "주간 보고",
+        "월간 보고",
+        "리포트"
+      ],
+      "extra_instructions": "보고서·분석 모드입니다. 팀원별 업무 시간, 카테고리 분포, 미작성자 및 핵심 이슈를 구조화해 정리하세요."
+    },
+    "default": {
+      "display_name": "기본 에이전트",
+      "description": "일반 질의 및 기본 작업용 균형 경량 모델",
+      "model": "gemini-4-carbon-low",
+      "effort": null,
+      "agent": null,
+      "priority": 0,
+      "allowed_permissions": [
+        "mcp(my-automation/*)"
+      ],
+      "aliases": [
+        "default",
+        "기본"
+      ],
+      "auto_match_keywords": [],
+      "extra_instructions": ""
+    }
+  }
+}

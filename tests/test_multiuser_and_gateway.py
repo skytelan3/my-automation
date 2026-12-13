@@ -924,3 +924,177 @@ def test_mcp_server_tool_level_rbac(tmp_path: Path, monkeypatch: pytest.MonkeyPa
     assert who_m["is_master"] is True
     vault_res = mcp_server.vault_health_check(secret_names=[])
     assert vault_res.get("permission_denied") is not True
+
+
+def test_agent_profiles_routing_override_and_gateway_isolation(tmp_path: Path) -> None:
+    import json
+    from src.core.profiles import AgentProfileRegistry
+
+    proj_dir = tmp_path / "proj"
+    rt_dir = tmp_path / "rt"
+    proj_dir.mkdir()
+    rt_dir.mkdir()
+    cred_path = rt_dir / "gcp-sa-key.json"
+    cred_path.write_text('{"type": "service_account"}', encoding="utf-8")
+
+    # Copy real repo agent_profiles.json into proj_dir and add a local override
+    repo_profiles = Path(__file__).resolve().parent.parent / "agent_profiles.json"
+    (proj_dir / "agent_profiles.json").write_text(
+        repo_profiles.read_text(encoding="utf-8"), encoding="utf-8"
+    )
+    (rt_dir / "agent_profiles.json").write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "profiles": {
+                    "worklog": {
+                        "display_name": "업무이력 (커스텀)",
+                        "model": "gemini-4-hydrogen-low",
+                        "effort": "low",
+                        "agent": "worklog-fast",
+                        "priority": 10,
+                        "aliases": ["worklog", "업무", "등록"],
+                        "auto_match_keywords": ["업무 이력", "일감 이관"],
+                    }
+                },
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+
+    cfg = AppConfig(
+        project_dir=proj_dir,
+        runtime_dir=rt_dir,
+        state_dir=rt_dir / "state",
+        gcp_project_id="test-project",
+        gcp_credentials_path=cred_path,
+        telegram_secret_name="telegram-bot-config",
+        daouoffice_secret_name="daouoffice-credentials",
+        daouoffice_login_url="https://watchtek.daouoffice.com/login",
+    )
+    preg = AgentProfileRegistry.from_config(cfg)
+
+    # 1. Explicit one-shot prefix (!업무 ... / !report ...)
+    prof, cleaned, reason = preg.resolve_for_prompt("!업무 일감 이관 0.5시간")
+    assert prof.name == "worklog"
+    assert prof.display_name == "업무이력 (커스텀)"
+    assert cleaned == "일감 이관 0.5시간"
+    assert reason == "explicit"
+
+    # 2. Keyword priority: report(20) beats worklog(10) on '주간 업무 이력 보고'
+    prof_r, cleaned_r, reason_r = preg.resolve_for_prompt("이번 주간 보고 정리해줘")
+    assert prof_r.name == "report"
+    assert prof_r.model == "gemini-4-neon-medium"
+    assert reason_r == "auto_keyword"
+
+    # 3. Auto keyword match for worklog
+    prof_w, _, reason_w = preg.resolve_for_prompt("업무 이력 등록, #12345 일감 이관 0.5시간")
+    assert prof_w.name == "worklog"
+    assert prof_w.model == "gemini-4-hydrogen-low"
+    assert reason_w == "auto_keyword"
+
+    # 4. Pinned overrides keyword match
+    prof_p, _, reason_p = preg.resolve_for_prompt("일간 보고 작성", pinned_profile="worklog")
+    assert prof_p.name == "worklog"
+    assert reason_p == "pinned"
+
+    # 5. Fallback to default
+    prof_d, _, reason_d = preg.resolve_for_prompt("안녕")
+    assert prof_d.name == "default"
+    assert prof_d.model == "gemini-4-carbon-low"
+    assert reason_d == "default"
+
+    # 6. AgyCliBackend passes profile model/effort/agent (CLI --model still overrides)
+    backend = AgyCliBackend(proj_dir, agy_executable="agy")
+    cmd = backend.build_command("테스트", profile=prof_w)
+    assert cmd[cmd.index("--model") + 1] == "gemini-4-hydrogen-low"
+    assert cmd[cmd.index("--effort") + 1] == "low"
+    assert cmd[cmd.index("--agent") + 1] == "worklog-fast"
+
+    override_backend = AgyCliBackend(proj_dir, agy_executable="agy", model="custom-top")
+    cmd_override = override_backend.build_command("테스트", profile=prof_w)
+    assert cmd_override[cmd_override.index("--model") + 1] == "custom-top"
+
+    # 7. Gateway !profile pin/reset and per-profile session isolation
+    reg = UserRegistry(cfg.users_registry_path)
+    reg.upsert_user(
+        UserProfile(
+            user_id="master",
+            display_name="전하늘",
+            role=ROLE_MASTER,
+            channels={"slack": "U_MASTER"},
+            default_channel="slack",
+        )
+    )
+    adapter = _MemoryAdapter()
+    adapter.channel_name = "slack"
+
+    class _ProfileBackend:
+        def __init__(self) -> None:
+            self.calls: list[dict[str, Any]] = []
+
+        def run_task(
+            self,
+            prompt: str,
+            conversation_id: str | None = None,
+            on_progress: Any = None,
+            cancel_event: Any = None,
+            context: Any = None,
+            profile: Any = None,
+        ) -> BridgeTaskResult:
+            pname = profile.name if profile else "none"
+            self.calls.append({"prompt": prompt, "profile": pname, "in_conv": conversation_id})
+            return BridgeTaskResult(
+                ok=True,
+                response=f"ok:{pname}",
+                conversation_id=conversation_id or f"conv-{pname}",
+                duration_seconds=0.1,
+            )
+
+    pbackend = _ProfileBackend()
+    gw = AutomationGateway(
+        cfg=cfg,
+        adapters={"slack": adapter},
+        backend=pbackend,
+        registry=reg,
+        broker=InteractionBroker(cfg.app_state_dir("interaction_broker")),
+        progress_interval_seconds=0.0,
+        profile_registry=preg,
+    )
+
+    assert gw.handle_event(
+        IncomingMessage(channel="slack", external_user_id="U_MASTER", chat_id="D_M", text="!profile")
+    ) == "command_profile"
+    assert "worklog" in adapter.sent[-1][1]
+
+    assert gw.handle_event(
+        IncomingMessage(channel="slack", external_user_id="U_MASTER", chat_id="D_M", text="!프로필 report")
+    ) == "command_profile"
+    assert gw.get_pinned_profile("master") == "report"
+
+    gw.start_worker()
+    try:
+        # Pinned 'report' runs even for general text
+        gw.handle_event(
+            IncomingMessage(channel="slack", external_user_id="U_MASTER", chat_id="D_M", text="요약해줘")
+        )
+        gw._get_or_create_worker_state("master").task_queue.join()
+        assert pbackend.calls[-1]["profile"] == "report"
+        assert gw.get_conversation_id("master", "slack", profile_name="report") == "conv-report"
+
+        # Reset pinning back to auto, then one-shot !업무 routes to worklog with its own session
+        assert gw.handle_event(
+            IncomingMessage(channel="slack", external_user_id="U_MASTER", chat_id="D_M", text="!profile auto")
+        ) == "command_profile"
+        assert gw.get_pinned_profile("master") is None
+
+        gw.handle_event(
+            IncomingMessage(channel="slack", external_user_id="U_MASTER", chat_id="D_M", text="!업무 #12345 등록")
+        )
+        gw._get_or_create_worker_state("master").task_queue.join()
+        assert pbackend.calls[-1] == {"prompt": "#12345 등록", "profile": "worklog", "in_conv": None}
+        assert gw.get_conversation_id("master", "slack", profile_name="worklog") == "conv-worklog"
+        assert gw.get_conversation_id("master", "slack", profile_name="report") == "conv-report"
+    finally:
+        gw.stop_worker(wait=True)

@@ -34,6 +34,7 @@ from src.core.identity import (
     UserRegistry,
     build_default_master_profile,
 )
+from src.core.profiles import AgentProfileRegistry
 from src.core.telegram import TelegramApiError, TelegramService, discover_chat_ids
 from src.core.telegram_bridge import TelegramBridge
 from src.core.vault import GcpVaultService
@@ -569,6 +570,33 @@ def cmd_slack_ask_otp(
     return 0 if result.ok else 1
 
 
+def cmd_profiles() -> int:
+    """List pre-defined agent profiles and their configured model/routing rules."""
+    cfg = load_config()
+    try:
+        reg = AgentProfileRegistry.from_config(cfg)
+    except ValueError as exc:
+        print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False, indent=2))
+        return 1
+    profiles = [p.to_dict() for p in reg.list_profiles()]
+    print(
+        json.dumps(
+            {
+                "ok": True,
+                "default_profiles_path": str(cfg.default_profiles_path),
+                "default_profiles_exists": cfg.default_profiles_path.is_file(),
+                "override_profiles_path": str(cfg.override_profiles_path),
+                "override_profiles_exists": cfg.override_profiles_path.is_file(),
+                "count": len(profiles),
+                "profiles": profiles,
+            },
+            ensure_ascii=False,
+            indent=2,
+        )
+    )
+    return 0
+
+
 def cmd_gateway(
     channels: list[str] | None = None,
     mode: str = "auto",
@@ -624,6 +652,7 @@ def cmd_gateway(
         fallback_master=fallback_master,
     )
     broker = InteractionBroker(cfg.app_state_dir("interaction_broker"))
+    profile_reg = AgentProfileRegistry.from_config(cfg)
     backend = AgyCliBackend(
         project_dir=cfg.project_dir,
         mode=mode,
@@ -632,12 +661,16 @@ def cmd_gateway(
     )
     exe = backend._resolve_executable()
     users_count = len(registry.list_users(include_disabled=False))
+    profiles_summary = ", ".join(
+        f"{p.name}={model or p.model or 'CLI기본'}" for p in profile_reg.list_profiles()
+    )
     print(
         f"[my-automation] AutomationGateway를 시작합니다.\n"
         f"  - workspace : {cfg.project_dir}\n"
         f"  - agy cli   : {exe} (mode={mode})\n"
         f"  - channels  : {', '.join(adapters.keys())}\n"
         f"  - users     : {users_count}명 ({cfg.users_registry_path})\n"
+        f"  - profiles  : {profiles_summary}\n"
         f"  - broker    : {broker.broker_dir}\n"
         "종료하려면 Ctrl+C 를 누르세요."
     )
@@ -648,6 +681,7 @@ def cmd_gateway(
         registry=registry,
         broker=broker,
         poll_timeout=poll_timeout,
+        profile_registry=profile_reg,
     )
     gw.run_forever()
     return 0
@@ -883,6 +917,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_user_rm = sub.add_parser("user-remove", help="users.json에서 사용자 제거")
     p_user_rm.add_argument("user_id", help="제거할 사용자 ID")
 
+    sub.add_parser("profiles", help="사전 정의된 에이전트 프로필 및 모델 매핑 조회")
+
     p_gw = sub.add_parser(
         "gateway",
         help="멀티채널·멀티유저 AutomationGateway 데몬 실행",
@@ -1019,6 +1055,8 @@ def main(argv: list[str] | None = None) -> int:
         )
     if args.command == "user-remove":
         return cmd_user_remove(user_id=args.user_id)
+    if args.command == "profiles":
+        return cmd_profiles()
     if args.command == "gateway":
         return cmd_gateway(
             channels=args.channels,

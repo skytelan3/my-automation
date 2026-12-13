@@ -35,6 +35,7 @@ from src.core.identity import (
     UserRegistry,
     build_default_master_profile,
 )
+from src.core.profiles import AgentProfile, AgentProfileRegistry, validate_profile_name
 
 logger = logging.getLogger(__name__)
 
@@ -52,6 +53,10 @@ _BUILTIN_COMMAND_ALIASES: dict[str, str] = {
     "동기화": "sync",
     "cancel": "cancel",
     "취소": "cancel",
+    "profile": "profile",
+    "profiles": "profile",
+    "프로필": "profile",
+    "모델": "profile",
 }
 
 
@@ -67,7 +72,10 @@ def _parse_builtin_command(text: str) -> str | None:
     return _BUILTIN_COMMAND_ALIASES.get(token)
 
 
-def _build_system_preface(context: RequestContext | None = None) -> str:
+def _build_system_preface(
+    context: RequestContext | None = None,
+    profile: AgentProfile | None = None,
+) -> str:
     if context is None:
         channel_label = "telegram"
         caller_line = "- 호출자: master (관리자)\n"
@@ -91,14 +99,23 @@ def _build_system_preface(context: RequestContext | None = None) -> str:
                 "Vault 점검·강제 로그인·카탈로그 동기화·OTP 입력 불가)\n"
             )
 
+    profile_line = ""
+    extra_inst = ""
+    if profile is not None:
+        profile_line = f"- 에이전트 프로필: {profile.display_name} (`{profile.name}`)\n"
+        if profile.extra_instructions:
+            extra_inst = f"\n[프로필 지침] {profile.extra_instructions}\n"
+
     return (
         f"[{channel_label.upper()} 게이트웨이 요청] 이 메시지는 사용자의 {channel_label} 채널에서 전달되었습니다.\n"
         f"{caller_line}"
         f"{rbac_line}"
+        f"{profile_line}"
         "한국어로 간결하고 명확하게 답변해 주세요. "
         "필요 시 my-automation MCP 도구를 사용하고, 다우오피스 업무 이력 등록/일간 보고 작성 시에는 "
         "반드시 daouoffice_get_catalog → daouoffice_draft_worklog → daouoffice_submit_worklog "
-        "(채널 승인) 절차를 따르며 비밀번호·쿠키·원본 OTP는 절대 출력하지 마세요.\n\n"
+        "(채널 승인) 절차를 따르며 비밀번호·쿠키·원본 OTP는 절대 출력하지 마세요."
+        f"{extra_inst}\n\n"
         "사용자 요청:\n"
     )
 
@@ -165,12 +182,16 @@ class AgyCliBackend:
         model: str | None = None,
         timeout_seconds: int = 600,
         allowed_permissions: list[str] | tuple[str, ...] | None = None,
+        effort: str | None = None,
+        agent: str | None = None,
     ) -> None:
         self.project_dir = project_dir
         self._explicit_exe = agy_executable
         self.mode = mode
         self.model = model
         self.timeout_seconds = timeout_seconds
+        self.effort = effort
+        self.agent = agent
         self.allowed_permissions = (
             list(allowed_permissions)
             if allowed_permissions is not None
@@ -197,13 +218,22 @@ class AgyCliBackend:
         prompt: str,
         conversation_id: str | None = None,
         context: RequestContext | None = None,
+        profile: AgentProfile | None = None,
     ) -> list[str]:
         """Build CLI invocation args for a new or continued conversation turn."""
         exe = self._resolve_executable()
         effective_prompt = (
             prompt
             if conversation_id
-            else f"{_build_system_preface(context)}{prompt}"
+            else f"{_build_system_preface(context, profile=profile)}{prompt}"
+        )
+        effective_model = self.model or (profile.model if profile else None)
+        effective_effort = self.effort or (profile.effort if profile else None)
+        effective_agent = self.agent or (profile.agent if profile else None)
+        effective_perms = (
+            list(profile.allowed_permissions)
+            if (profile and profile.allowed_permissions)
+            else list(self.allowed_permissions)
         )
         cmd = [
             exe,
@@ -212,11 +242,15 @@ class AgyCliBackend:
             "--mode",
             self.mode,
         ]
-        if self.model:
-            cmd.extend(["--model", self.model])
-        if self.allowed_permissions:
+        if effective_model:
+            cmd.extend(["--model", effective_model])
+        if effective_effort:
+            cmd.extend(["--effort", effective_effort])
+        if effective_agent:
+            cmd.extend(["--agent", effective_agent])
+        if effective_perms:
             settings_payload = json.dumps(
-                {"permissions": {"allow": list(self.allowed_permissions)}},
+                {"permissions": {"allow": effective_perms}},
                 separators=(",", ":"),
             )
             cmd.extend(["--settings", settings_payload])
@@ -232,12 +266,14 @@ class AgyCliBackend:
         on_progress: Callable[[str], None] | None = None,
         cancel_event: threading.Event | None = None,
         context: RequestContext | None = None,
+        profile: AgentProfile | None = None,
     ) -> BridgeTaskResult:
         """Run one Antigravity CLI turn, streaming step progress and returning the final text."""
         cmd = self.build_command(
             prompt,
             conversation_id=conversation_id,
             context=context,
+            profile=profile,
         )
         proc_env = os.environ.copy()
         if context is not None:
@@ -366,7 +402,7 @@ class _UserWorkerState:
 
     def __init__(self, user_id: str) -> None:
         self.user_id = user_id
-        self.task_queue: queue.Queue[tuple[RequestContext, str] | None] = queue.Queue()
+        self.task_queue: queue.Queue[tuple[Any, ...] | None] = queue.Queue()
         self.lock = threading.Lock()
         self.active_task: str | None = None
         self.cancel_event: threading.Event | None = None
@@ -386,6 +422,7 @@ class AutomationGateway:
         poll_timeout: int = 20,
         progress_interval_seconds: float = 5.0,
         max_concurrent_users: int = 4,
+        profile_registry: AgentProfileRegistry | None = None,
     ) -> None:
         self.cfg = cfg
         self.adapters: dict[str, ChannelAdapter] = {
@@ -397,6 +434,7 @@ class AutomationGateway:
             fallback_master=build_default_master_profile(),
         )
         self.broker = broker or InteractionBroker(cfg.app_state_dir("interaction_broker"))
+        self.profile_registry = profile_registry or AgentProfileRegistry.from_config(cfg)
         self.poll_timeout = poll_timeout
         self.progress_interval_seconds = progress_interval_seconds
         self._concurrency_sem = threading.Semaphore(max(1, int(max_concurrent_users)))
@@ -425,13 +463,23 @@ class AutomationGateway:
                 state.worker_thread = thread
                 thread.start()
 
-    def _session_path(self, user_id: str, channel: str) -> Path:
+    def _session_path(
+        self, user_id: str, channel: str, profile_name: str | None = None
+    ) -> Path:
         safe_ch = re.sub(r"[^a-zA-Z0-9_-]", "_", (channel or "default").strip().lower())
-        return self.cfg.user_state_dir(user_id, "gateway") / f"session_{safe_ch}.json"
+        if not profile_name or profile_name.strip().lower() == "default":
+            return self.cfg.user_state_dir(user_id, "gateway") / f"session_{safe_ch}.json"
+        safe_prof = validate_profile_name(profile_name)
+        return (
+            self.cfg.user_state_dir(user_id, "gateway")
+            / f"session_{safe_ch}_{safe_prof}.json"
+        )
 
-    def get_conversation_id(self, user_id: str, channel: str) -> str | None:
-        """Load persisted conversation_id scoped to (user_id, channel)."""
-        path = self._session_path(user_id, channel)
+    def get_conversation_id(
+        self, user_id: str, channel: str, profile_name: str | None = None
+    ) -> str | None:
+        """Load persisted conversation_id scoped to (user_id, channel[, profile])."""
+        path = self._session_path(user_id, channel, profile_name=profile_name)
         if not path.is_file():
             return None
         try:
@@ -442,13 +490,60 @@ class AutomationGateway:
         return str(cid).strip() if cid else None
 
     def save_conversation_id(
-        self, user_id: str, channel: str, conversation_id: str | None
+        self,
+        user_id: str,
+        channel: str,
+        conversation_id: str | None,
+        profile_name: str | None = None,
     ) -> None:
-        """Persist conversation_id scoped to (user_id, channel)."""
-        path = self._session_path(user_id, channel)
+        """Persist conversation_id scoped to (user_id, channel[, profile])."""
+        path = self._session_path(user_id, channel, profile_name=profile_name)
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(
             json.dumps({"conversation_id": conversation_id}, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+
+    def clear_all_conversations(self, user_id: str, channel: str) -> None:
+        """Reset conversation sessions across all profiles for (user_id, channel)."""
+        safe_ch = re.sub(r"[^a-zA-Z0-9_-]", "_", (channel or "default").strip().lower())
+        gw_dir = self.cfg.user_state_dir(user_id, "gateway")
+        if gw_dir.is_dir():
+            for path in gw_dir.glob(f"session_{safe_ch}*.json"):
+                try:
+                    path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+        self.save_conversation_id(user_id, channel, None)
+
+    def _pinned_profile_path(self, user_id: str) -> Path:
+        return self.cfg.user_state_dir(user_id, "gateway") / "profile.json"
+
+    def get_pinned_profile(self, user_id: str) -> str | None:
+        """Return pinned agent profile name for a user, or None for automatic routing."""
+        path = self._pinned_profile_path(user_id)
+        if not path.is_file():
+            return None
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        prof = data.get("profile") if isinstance(data, dict) else None
+        return str(prof).strip().lower() if prof else None
+
+    def set_pinned_profile(self, user_id: str, profile_name: str | None) -> None:
+        """Pin a profile for a user or clear pinning (None -> automatic routing)."""
+        path = self._pinned_profile_path(user_id)
+        if profile_name is None:
+            try:
+                path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            return
+        norm = validate_profile_name(profile_name)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(
+            json.dumps({"profile": norm}, ensure_ascii=False, indent=2),
             encoding="utf-8",
         )
 
@@ -604,13 +699,32 @@ class AutomationGateway:
             )
         lines.extend(
             [
+                f"• {p}profile : 에이전트·모델 프로필 조회/고정 ({p}profile <이름|auto>)",
                 f"• {p}new : 내 이전 대화 맥락 초기화 (새 대화 시작)",
                 f"• {p}cancel : 현재 실행 중인 내 작업 중단",
                 f"• {p}help : 도움말 보기",
-                "• 한글 별칭: !상태, !새대화, !취소, !도움"
+                f"• 1회성 모델 지정: {p}업무 <내용> (고속) · {p}보고 <내용> (고품질)",
+                "• 한글 별칭: !상태, !프로필, !새대화, !취소, !도움"
                 + (", !동기화" if ctx.is_master else ""),
             ]
         )
+        return "\n".join(lines)
+
+    def _build_profile_text(self, ctx: RequestContext) -> str:
+        p = _command_prefix(ctx.channel)
+        pinned = self.get_pinned_profile(ctx.user_id)
+        mode_desc = f"고정됨 (`{pinned}`)" if pinned else "자동 라우팅 (`auto`: 키워드 기반)"
+        lines = [
+            f"🎛️ [에이전트 프로필 목록] (현재 모드: {mode_desc})",
+            "",
+        ]
+        for prof in self.profile_registry.list_profiles():
+            model_txt = prof.model or "CLI 기본값"
+            alias_txt = ", ".join(f"{p}{a}" for a in prof.aliases) if prof.aliases else prof.name
+            lines.append(f"• `{prof.name}` ({prof.display_name}) → `{model_txt}`")
+            lines.append(f"  {prof.description} | 별칭: {alias_txt}")
+        lines.append("")
+        lines.append(f"변경: `{p}profile <이름>` 또는 `{p}profile auto` (1회성: `{p}업무 <요청>`)")
         return "\n".join(lines)
 
     def _build_status_text(self, ctx: RequestContext) -> str:
@@ -618,6 +732,7 @@ class AutomationGateway:
         with state.lock:
             active_task = state.active_task
         qsize = state.task_queue.qsize()
+        pinned = self.get_pinned_profile(ctx.user_id) or "auto (키워드 자동)"
         conv_id = self.get_conversation_id(ctx.user_id, ctx.channel)
         conv_short = conv_id[:8] if conv_id else "없음"
         state_file = self.cfg.app_state_dir("daouoffice") / DEFAULT_STORAGE_STATE_FILENAME
@@ -633,6 +748,7 @@ class AutomationGateway:
             f"📊 [게이트웨이 상태] ({ctx.display_name} · {ctx.role})\n"
             f"• 실행 상태: {'작업 중 (' + active_task[:40] + ')' if active_task else '대기 중'}\n"
             f"• 대기열: {qsize}건\n"
+            f"• 에이전트 프로필: {pinned}\n"
             f"• 대화 세션({ctx.channel}): {conv_short}\n"
             f"• 다우오피스 공용 쿠키: {'있음' if state_file.is_file() else '없음 (관리자 로그인 필요)'}\n"
             f"• 기준 정보 캐시: {catalog_synced}"
@@ -649,7 +765,7 @@ class AutomationGateway:
             self._best_effort_send(adapter, target, self._build_help_text(ctx))
             return "command_help"
         if canonical == "new":
-            self.save_conversation_id(ctx.user_id, ctx.channel, None)
+            self.clear_all_conversations(ctx.user_id, ctx.channel)
             self._best_effort_send(
                 adapter, target, "🆕 새 대화를 시작합니다. (내 이전 맥락 초기화)"
             )
@@ -657,6 +773,36 @@ class AutomationGateway:
         if canonical == "status":
             self._best_effort_send(adapter, target, self._build_status_text(ctx))
             return "command_status"
+        if canonical == "profile":
+            parts = cmd.strip().split(None, 1)
+            arg = parts[1].strip() if len(parts) > 1 else ""
+            if not arg:
+                self._best_effort_send(adapter, target, self._build_profile_text(ctx))
+                return "command_profile"
+            if arg.lower() in {"auto", "자동", "reset", "해제"}:
+                self.set_pinned_profile(ctx.user_id, None)
+                self._best_effort_send(
+                    adapter,
+                    target,
+                    "🔄 에이전트 프로필을 자동 라우팅(`auto`)으로 전환했습니다.",
+                )
+                return "command_profile"
+            matched = self.profile_registry.get_profile(arg)
+            if matched is None:
+                avail = ", ".join(p.name for p in self.profile_registry.list_profiles())
+                self._best_effort_send(
+                    adapter,
+                    target,
+                    f"⚠️ 알 수 없는 프로필 '{arg}'입니다. 사용 가능: {avail}, auto",
+                )
+                return "command_profile"
+            self.set_pinned_profile(ctx.user_id, matched.name)
+            self._best_effort_send(
+                adapter,
+                target,
+                f"🎛️ 기본 프로필을 `{matched.name}` ({matched.display_name} · `{matched.model or 'CLI 기본값'}`)로 고정했습니다.",
+            )
+            return "command_profile"
         if canonical == "sync":
             try:
                 require_master(ctx, "gateway.cmd.sync")
@@ -794,11 +940,15 @@ class AutomationGateway:
             if handled is not None:
                 return handled
 
+        profile, effective_prompt, _reason = self.profile_registry.resolve_for_prompt(
+            text, pinned_profile=self.get_pinned_profile(ctx.user_id)
+        )
+
         state = self._get_or_create_worker_state(ctx.user_id)
         with state.lock:
             is_busy = state.active_task is not None
         pending = state.task_queue.qsize()
-        state.task_queue.put((ctx, text))
+        state.task_queue.put((ctx, effective_prompt, profile))
         if self._workers_started:
             self._ensure_user_worker_started(state)
 
@@ -817,6 +967,7 @@ class AutomationGateway:
         on_progress: Callable[[str], None],
         cancel_event: threading.Event,
         context: RequestContext,
+        profile: AgentProfile | None = None,
     ) -> BridgeTaskResult:
         kwargs: dict[str, Any] = {
             "conversation_id": conversation_id,
@@ -825,17 +976,24 @@ class AutomationGateway:
         }
         try:
             sig = inspect.signature(self.backend.run_task)
-            if "context" in sig.parameters or any(
+            has_var_kw = any(
                 p.kind == inspect.Parameter.VAR_KEYWORD
                 for p in sig.parameters.values()
-            ):
+            )
+            if "context" in sig.parameters or has_var_kw:
                 kwargs["context"] = context
+            if profile is not None and ("profile" in sig.parameters or has_var_kw):
+                kwargs["profile"] = profile
         except (TypeError, ValueError):
             pass
         return self.backend.run_task(prompt, **kwargs)
 
     def _execute_task(
-        self, state: _UserWorkerState, ctx: RequestContext, prompt: str
+        self,
+        state: _UserWorkerState,
+        ctx: RequestContext,
+        prompt: str,
+        profile: AgentProfile | None = None,
     ) -> None:
         adapter = self.adapters.get(ctx.channel)
         if adapter is None:
@@ -849,8 +1007,15 @@ class AutomationGateway:
             state.cancel_event = cancel_ev
 
         status_msg_id: str | None = None
+        effective_model = getattr(self.backend, "model", None) or (
+            profile.model if profile else None
+        )
+        badge = ""
+        if profile is not None:
+            badge_inner = f"{profile.display_name} · {effective_model}" if effective_model else profile.display_name
+            badge = f" [{badge_inner}]"
         try:
-            sent = adapter.send_message("⏳ 요청을 접수했습니다. 처리 중...", target_id=target)
+            sent = adapter.send_message(f"⏳ 요청을 접수했습니다.{badge} 처리 중...", target_id=target)
             status_msg_id = sent.message_id
         except ChannelError as exc:
             logger.debug("Initial status message failed: %s", exc)
@@ -866,18 +1031,27 @@ class AutomationGateway:
             if adapter.edit_message(target, status_msg_id, stage_text):
                 last_edit_at[0] = now
 
+        profile_key = profile.name if profile else None
         try:
             with self._concurrency_sem:
-                conv_id = self.get_conversation_id(ctx.user_id, ctx.channel)
+                conv_id = self.get_conversation_id(
+                    ctx.user_id, ctx.channel, profile_name=profile_key
+                )
                 result = self._invoke_backend(
                     prompt,
                     conversation_id=conv_id,
                     on_progress=_on_progress,
                     cancel_event=cancel_ev,
                     context=ctx,
+                    profile=profile,
                 )
             if result.conversation_id:
-                self.save_conversation_id(ctx.user_id, ctx.channel, result.conversation_id)
+                self.save_conversation_id(
+                    ctx.user_id,
+                    ctx.channel,
+                    result.conversation_id,
+                    profile_name=profile_key,
+                )
 
             dur = (
                 f" ({result.duration_seconds:.1f}초)"
@@ -911,8 +1085,12 @@ class AutomationGateway:
             try:
                 if item is None:
                     return
-                ctx, prompt = item
-                self._execute_task(state, ctx, prompt)
+                if len(item) == 3:
+                    ctx, prompt, profile = item
+                else:
+                    ctx, prompt = item
+                    profile = None
+                self._execute_task(state, ctx, prompt, profile=profile)
             finally:
                 state.task_queue.task_done()
 
