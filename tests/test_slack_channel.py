@@ -190,6 +190,22 @@ def test_slack_chunking_blocks_and_token_redaction(tmp_path: Path) -> None:
     assert all(len(b["text"]["text"]) <= 2900 for b in section_blocks)
     assert blocks[-1]["type"] == "actions"
 
+    adapter = SlackChannelAdapter(
+        SlackConfig(SECRET_BOT_TOKEN, SECRET_APP_TOKEN, master_user_id="U_MASTER"),
+        web_client=_FakeWebClient(),
+    )
+    adapter.clear_approval_buttons(
+        "D_MASTER",
+        "1700.99",
+        preserved_text=long_summary + "\n\n— ✅ 승인됨",
+    )
+    upd_method, upd_kwargs = adapter._web.calls[-1]
+    assert upd_method == "chat_update"
+    assert upd_kwargs["ts"] == "1700.99"
+    assert all(b["type"] == "section" for b in upd_kwargs["blocks"])
+    assert len(upd_kwargs["blocks"]) >= 2
+    assert "라인 59:" in upd_kwargs["blocks"][-1]["text"]["text"]
+
     web_err = _FakeWebClient(fail_on_method="chat_postMessage")
     adapter = SlackChannelAdapter(
         SlackConfig(SECRET_BOT_TOKEN, SECRET_APP_TOKEN, master_user_id="U_MASTER"),

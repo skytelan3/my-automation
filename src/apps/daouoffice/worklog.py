@@ -1115,47 +1115,104 @@ class DaouOfficeWorklogService:
             "req_users": [u.get("full_name") or u.get("name") for u in req_users_entries],
             "req_note": req_note,
             "content": content,
+            "remaining": remaining,
             "planned_next_items": planned_summary,
         }
         return payload, summary, warnings
 
     @staticmethod
+    def _format_planned_items_lines(planned: list[dict[str, Any]] | None) -> list[str]:
+        rows: list[str] = []
+        for p_idx, p_item in enumerate(planned or [], start=1):
+            if not isinstance(p_item, dict):
+                continue
+            p_title = str(p_item.get("title") or "").strip()
+            p_detail = str(p_item.get("detail") or "").strip()
+            p_hours = p_item.get("expected_hours")
+            p_status = str(p_item.get("goal_status") or "").strip()
+
+            head = p_title or "-"
+            if p_detail:
+                head = f"{p_title} — {p_detail}" if p_title else p_detail
+
+            meta_parts: list[str] = []
+            if p_hours is not None and p_hours != "":
+                meta_parts.append(f"예상: {p_hours}H")
+            if p_status and p_status != "선택안함":
+                meta_parts.append(f"목표: {p_status}")
+            suffix = f" ({', '.join(meta_parts)})" if meta_parts else ""
+            rows.append(f"   {p_idx}) {head}{suffix}")
+        return rows
+
+    @classmethod
     def _format_telegram_preview(
+        cls,
         draft_id: str,
         summaries: list[dict[str, Any]],
         total_hours: float,
+        warnings: list[str] | None = None,
     ) -> str:
         lines = [
             f"📝 [다우오피스 업무 이력 등록 승인 요청] ({draft_id})",
             f"대상: 115. DX파트 업무이력 | 총 {len(summaries)}건 · {total_hours}H",
-            "",
         ]
         for idx, item in enumerate(summaries, start=1):
-            sub_txt = " / ".join(s["label"] for s in item.get("sub_categories") or [])
+            lines.append("")
+            lines.append("━━━━━━━━━━━━━━━━━━━━")
+            sub_txt = " > ".join(s["label"] for s in item.get("sub_categories") or [])
             cat_line = f"{item['category']}" + (f" > {sub_txt}" if sub_txt else "")
             hrs_txt = f"{item['hours']}H" if item.get("hours") is not None else "-"
+            progress_val = item.get("progress")
+            status_txt = str(item.get("status") or "-")
+            if progress_val is not None:
+                status_txt = f"{status_txt} ({progress_val:g}%)"
             assignees_txt = ", ".join(item.get("assignees") or [])
-            lines.append(f"{idx}. [{item['work_date']}] {item['title']}")
+            work_date = item.get("work_date") or "-"
+            due_date = item.get("due_date") or work_date
+
+            lines.append(f"{idx}. [{work_date}] {item['title']}")
+            lines.append(f"• 업무구분: {cat_line}")
+            lines.append(f"• Keyword: {item.get('keyword') or '-'}")
             lines.append(
-                f"   • 분류: {cat_line} | 상태: {item['status']} | 시간: {hrs_txt}"
+                f"• 상태: {status_txt} | 시간: {hrs_txt} | 근무형태: {item.get('work_type') or '-'}"
+            )
+            lines.append(
+                f"• 완료예정일: {due_date}"
                 + (f" | 수행자: {assignees_txt}" if assignees_txt else "")
             )
             if item.get("req_users") or item.get("req_depts"):
-                depts = ", ".join(item.get("req_depts") or [])
-                users = ", ".join(item.get("req_users") or [])
-                lines.append(f"   • 요청: {depts} / {users}".strip())
-            preview_body = " ".join(str(item.get("content") or "").splitlines()).strip()
-            if len(preview_body) > 120:
-                preview_body = preview_body[:117] + "..."
-            lines.append(f"   • 내용: {preview_body}")
-            if item.get("planned_next_items"):
-                lines.append(f"   • 명일 예정 업무(표): {len(item['planned_next_items'])}건")
+                depts = ", ".join(item.get("req_depts") or []) or "-"
+                users = ", ".join(item.get("req_users") or []) or "-"
+                lines.append(f"• 요청부서/담당자: {depts} / {users}")
+            if item.get("req_note"):
+                lines.append(f"• 요청내용: {item['req_note']}")
+
+            body_raw = str(item.get("content") or "").replace("\r\n", "\n").rstrip()
+            lines.append("")
+            lines.append("[업무내용]")
+            lines.append(body_raw if body_raw else "(내용 없음)")
+
+            rem_raw = str(item.get("remaining") or "").replace("\r\n", "\n").strip()
+            if rem_raw:
+                lines.append("")
+                lines.append("[잔여업무]")
+                lines.append(rem_raw)
+
+            plan_rows = cls._format_planned_items_lines(item.get("planned_next_items"))
+            if plan_rows:
+                lines.append("")
+                lines.append(f"[명일 업무 진행 계획 (표 · {len(plan_rows)}건)]")
+                lines.extend(plan_rows)
+
+        if warnings:
+            lines.append("")
+            lines.append("⚠️ 확인 사항")
+            for w in warnings:
+                lines.append(f"• {w}")
+
         lines.append("")
-        lines.append("등록을 진행할까요?")
-        text = "\n".join(lines)
-        if len(text) > 3800:
-            text = text[:3790] + "\n... (이하 생략)"
-        return text
+        lines.append("위 내용 전체로 등록을 진행할까요?")
+        return "\n".join(lines)
 
     def draft_worklogs(
         self,
@@ -1181,7 +1238,9 @@ class DaouOfficeWorklogService:
 
         total_hours = round(sum(float(s.get("hours") or 0.0) for s in summaries), 2)
         draft_id = f"wl-{uuid.uuid4().hex[:8]}"
-        telegram_preview = self._format_telegram_preview(draft_id, summaries, total_hours)
+        telegram_preview = self._format_telegram_preview(
+            draft_id, summaries, total_hours, warnings=warnings
+        )
 
         drafts = self._load_drafts()
         drafts[draft_id] = {
@@ -1225,17 +1284,31 @@ class DaouOfficeWorklogService:
             "",
         ]
         for ch in changes:
-            lines.append(f"• {ch['label']}: `{ch['before']}` → `{ch['after']}`")
+            before_val = str(ch.get("before") or "-").replace("\r\n", "\n")
+            after_val = str(ch.get("after") or "-").replace("\r\n", "\n")
+            is_multiline_or_long = (
+                "\n" in before_val
+                or "\n" in after_val
+                or len(before_val) > 80
+                or len(after_val) > 80
+            )
+            if not is_multiline_or_long:
+                lines.append(f"• {ch['label']}: {before_val} → {after_val}")
+            else:
+                lines.append("")
+                lines.append(f"• [{ch['label']}] 변경")
+                lines.append("  [변경 전]")
+                lines.append(before_val)
+                lines.append("")
+                lines.append("  [변경 후]")
+                lines.append(after_val)
         lines.append("")
         lines.append("위 내용으로 수정을 진행할까요?")
-        text = "\n".join(lines)
-        if len(text) > 3800:
-            text = text[:3790] + "\n... (이하 생략)"
-        return text
+        return "\n".join(lines)
 
-    @staticmethod
+    @classmethod
     def _compute_update_changes(
-        before: dict[str, Any], after: dict[str, Any]
+        cls, before: dict[str, Any], after: dict[str, Any]
     ) -> list[dict[str, Any]]:
         def _sub_str(item: dict[str, Any]) -> str:
             subs = item.get("sub_categories") or []
@@ -1273,19 +1346,19 @@ class DaouOfficeWorklogService:
                     {
                         "field": field_key,
                         "label": label,
-                        "before": old_v[:160],
-                        "after": new_v[:160],
+                        "before": old_v,
+                        "after": new_v,
                     }
                 )
         if before.get("planned_next_items") != after.get("planned_next_items"):
-            old_p = len(before.get("planned_next_items") or [])
-            new_p = len(after.get("planned_next_items") or [])
+            old_rows = cls._format_planned_items_lines(before.get("planned_next_items"))
+            new_rows = cls._format_planned_items_lines(after.get("planned_next_items"))
             changes.append(
                 {
                     "field": "planned_next_items",
                     "label": "명일 예정 업무(표)",
-                    "before": f"{old_p}건",
-                    "after": f"{new_p}건",
+                    "before": "\n".join(old_rows) if old_rows else "-",
+                    "after": "\n".join(new_rows) if new_rows else "-",
                 }
             )
         return changes

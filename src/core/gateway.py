@@ -718,9 +718,23 @@ class AutomationGateway:
                         "승인되었습니다." if approved else "거절되었습니다.",
                     )
                 msg_id = meta.get("message_id")
+                target_msg_id = str(msg_id) if msg_id is not None else event.message_id
+                summary_text = str(meta.get("summary") or "").strip()
+                clear_kwargs: dict[str, Any] = {}
+                if summary_text:
+                    try:
+                        sig = inspect.signature(adapter.clear_approval_buttons)
+                        if "preserved_text" in sig.parameters:
+                            status_tag = "✅ 승인됨" if approved else "❌ 거절됨"
+                            clear_kwargs["preserved_text"] = (
+                                f"{summary_text}\n\n— {status_tag}"
+                            )
+                    except (TypeError, ValueError):
+                        pass
                 adapter.clear_approval_buttons(
                     event.chat_id,
-                    str(msg_id) if msg_id is not None else event.message_id,
+                    target_msg_id,
+                    **clear_kwargs,
                 )
                 self.broker.resolve_waiter(
                     waiter["waiter_id"],

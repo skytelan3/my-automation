@@ -75,6 +75,15 @@ def split_slack_text(text: str, max_len: int = 3500) -> list[str]:
     return chunks
 
 
+def build_text_blocks(text: str, max_len: int = 2900) -> list[dict[str, Any]]:
+    """Build plain Slack Block Kit section blocks preserving newlines within block size limits."""
+    parts = split_slack_text(text, max_len=max_len) or ["요청 내용 없음"]
+    return [
+        {"type": "section", "text": {"type": "mrkdwn", "text": part}}
+        for part in parts
+    ]
+
+
 def build_approval_blocks(
     summary: str,
     request_id: str,
@@ -82,11 +91,7 @@ def build_approval_blocks(
     reject_label: str = "❌ 거절",
 ) -> list[dict[str, Any]]:
     """Build Block Kit section(s) + Approve/Reject action buttons (<=3000 chars per block)."""
-    parts = split_slack_text(summary, max_len=2900) or ["승인 요청"]
-    blocks: list[dict[str, Any]] = [
-        {"type": "section", "text": {"type": "mrkdwn", "text": part}}
-        for part in parts
-    ]
+    blocks = build_text_blocks(summary or "승인 요청", max_len=2900)
     blocks.append(
         {
             "type": "actions",
@@ -436,7 +441,8 @@ class SlackChannelAdapter:
         if not text or not text.strip():
             raise ValueError("Message text must not be empty.")
         channel_id = self.resolve_channel_id(target_id)
-        kwargs: dict[str, Any] = {"channel": channel_id, "text": text}
+        fallback_text = text[:3000] if blocks is not None else text
+        kwargs: dict[str, Any] = {"channel": channel_id, "text": fallback_text}
         if blocks is not None:
             kwargs["blocks"] = blocks
         resp = self._call_web("chat_postMessage", **kwargs)
@@ -502,13 +508,26 @@ class SlackChannelAdapter:
         return None
 
     def clear_approval_buttons(
-        self, target_id: str | None, message_id: str | None
+        self,
+        target_id: str | None,
+        message_id: str | None,
+        preserved_text: str | None = None,
     ) -> None:
-        """Remove Block Kit action buttons while preserving the message text."""
+        """Remove Block Kit action buttons while preserving full multi-section review text."""
         if not message_id:
             return
-        fallback_text = self._message_text_cache.get(str(message_id), "요청 처리 완료")
-        self.edit_message(target_id, message_id, fallback_text, blocks=[])
+        full_text = (
+            preserved_text
+            or self._message_text_cache.get(str(message_id))
+            or "요청 처리 완료"
+        )
+        preserved_blocks = build_text_blocks(full_text, max_len=2900)[:50]
+        self.edit_message(
+            target_id,
+            message_id,
+            full_text[:3000],
+            blocks=preserved_blocks,
+        )
 
     def _create_socket_client(self) -> Any:
         if self._socket_factory is not None:
@@ -857,6 +876,30 @@ class SlackChannelAdapter:
             error=f"OTP 입력 시간({timeout_seconds}초) 초과",
         )
 
+    def _send_approval_prompt(
+        self,
+        *,
+        summary: str,
+        dm_channel: str,
+        request_id: str,
+        approve_label: str,
+        reject_label: str,
+    ) -> tuple[SendResult, str]:
+        chunks = split_slack_text(summary, max_len=2900) or ["승인 요청"]
+        if len(chunks) > 48:
+            overflow_chunks = chunks[:-1]
+            final_text = chunks[-1]
+            for extra_chunk in overflow_chunks:
+                self.send_message(extra_chunk, target_id=dm_channel)
+        else:
+            final_text = summary
+        sent = self.send_message(
+            final_text,
+            target_id=dm_channel,
+            blocks=build_approval_blocks(final_text, request_id, approve_label, reject_label),
+        )
+        return sent, final_text
+
     def _request_approval_via_broker(
         self,
         summary: str,
@@ -868,10 +911,12 @@ class SlackChannelAdapter:
     ) -> ApprovalResult:
         assert self._broker is not None
         request_id = self._request_id_factory()
-        sent = self.send_message(
-            summary,
-            target_id=dm_channel,
-            blocks=build_approval_blocks(summary, request_id, approve_label, reject_label),
+        sent, final_summary = self._send_approval_prompt(
+            summary=summary,
+            dm_channel=dm_channel,
+            request_id=request_id,
+            approve_label=approve_label,
+            reject_label=reject_label,
         )
         waiter_id = self._broker.create_waiter(
             "approval",
@@ -883,6 +928,7 @@ class SlackChannelAdapter:
                 "request_id": request_id,
                 "message_id": sent.message_id,
                 "channel_id": dm_channel,
+                "summary": final_summary,
             },
         )
         deadline = self._clock() + timeout_seconds
@@ -1040,10 +1086,12 @@ class SlackChannelAdapter:
         client = self._create_socket_client()
         self._attach_listener(client)
         client.connect()
-        sent = self.send_message(
-            summary,
-            target_id=dm_channel,
-            blocks=build_approval_blocks(summary, request_id, approve_label, reject_label),
+        sent, final_summary = self._send_approval_prompt(
+            summary=summary,
+            dm_channel=dm_channel,
+            request_id=request_id,
+            approve_label=approve_label,
+            reject_label=reject_label,
         )
         deadline = self._clock() + timeout_seconds
         try:
@@ -1051,10 +1099,16 @@ class SlackChannelAdapter:
                 with self._standalone_lock:
                     resp = self._standalone_approval_results.pop(request_id, None)
                 if resp is not None:
-                    self.clear_approval_buttons(dm_channel, sent.message_id)
+                    approved = bool(resp.get("approved"))
+                    status_tag = "✅ 승인됨" if approved else "❌ 거절됨"
+                    self.clear_approval_buttons(
+                        dm_channel,
+                        sent.message_id,
+                        preserved_text=f"{final_summary}\n\n— {status_tag}",
+                    )
                     return ApprovalResult(
                         ok=True,
-                        approved=bool(resp.get("approved")),
+                        approved=approved,
                         decision=str(resp.get("decision") or "rejected"),
                         request_id=request_id,
                     )
@@ -1068,7 +1122,11 @@ class SlackChannelAdapter:
             except Exception:
                 pass
 
-        self.clear_approval_buttons(dm_channel, sent.message_id)
+        self.clear_approval_buttons(
+            dm_channel,
+            sent.message_id,
+            preserved_text=f"{final_summary}\n\n— ⏱️ 승인 시간 초과",
+        )
         self._best_effort_send_text(
             dm_channel, f"⏱️ 승인 응답 시간({timeout_seconds}초)이 초과되었습니다."
         )

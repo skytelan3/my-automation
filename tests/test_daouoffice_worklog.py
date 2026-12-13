@@ -919,3 +919,104 @@ def test_report_profile_loads_daily_report_guidelines(tmp_path: Path) -> None:
     assert "profiles/daily_report_guidelines.md" in report.instructions_files
     prompt = report.load_instructions(cfg=cfg)
     assert "daouoffice_get_daily_report_context" in prompt
+
+
+def test_full_multiline_create_and_update_previews_no_truncation(tmp_path: Path) -> None:
+    multiline_content = "\n".join(
+        [
+            "[진행 업무]",
+            "1. 베타 통합 검증(OS)",
+            "- 공통/설정 100%, SMS 70% (자동화 스크립트 수정 병행으로 지연) (담당자A)",
+            "- NMS 85% (일감 3건 등록) (담당자B)",
+            "2. 성능 검증",
+            "- 서버 최소 사양 검증 100% — 750대 10GB 메모리 안정성 확인 완료 (담당자C, 담당자D)",
+            "3. 실증 환경 배포 및 안정성 검증",
+            "- 제품 배포 2건: 고객사A(SMS 증설), 고객사B(POC) (담당자D)",
+            "4. 협업 검증",
+            "- 기술 지원: 기능 문의 1건, 일감 이관 6건 (담당자D)",
+        ]
+    )
+    assert len(multiline_content) > 250
+
+    svc = _seed_service_with_catalog(tmp_path)
+    draft = svc.draft_worklogs(
+        [
+            {
+                "title": "일간 업무 보고",
+                "category": "내부 업무",
+                "sub_category": "정기 보고서",
+                "keyword": "일간 업무 보고",
+                "work_date": "2026-12-10",
+                "due_date": "2026-12-11",
+                "status": "진행중",
+                "progress": 80,
+                "hours": 1.5,
+                "content": multiline_content,
+                "remaining": "잔여 검증 항목 1건\n내일 오전 완료 예정",
+                "planned_next_items": [
+                    {
+                        "title": "베타 통합 검증(OS)",
+                        "detail": "NCM 컨피그 조회 검증 지원",
+                        "expected_hours": 2.0,
+                        "goal_status": "진행중",
+                    },
+                    {
+                        "title": "내부 업무",
+                        "detail": "고객 지원 포털 개선",
+                        "goal_status": "진행중",
+                    },
+                ],
+            }
+        ]
+    )
+    preview = draft["telegram_preview"]
+    assert "Keyword: 일간 업무 보고" in preview
+    assert "상태: 진행중 (80%)" in preview
+    assert "근무형태: 사내근무" in preview
+    assert "완료예정일: 2026-12-11" in preview
+    assert multiline_content in preview
+    assert "잔여 검증 항목 1건\n내일 오전 완료 예정" in preview
+    assert "1) 베타 통합 검증(OS) — NCM 컨피그 조회 검증 지원 (예상: 2.0H, 목표: 진행중)" in preview
+    assert "2) 내부 업무 — 고객 지원 포털 개선 (목표: 진행중)" in preview
+    assert "..." not in preview
+
+    # Update preview also preserves full multi-line content diff (> 160 chars) & planned_next_items
+    updated_content = multiline_content + "\n5. 내부 업무\n- 사양 최적화 방안 보고서 작성 완료"
+    api = _DailyContextApiClient(
+        [
+            {
+                "id": "doc-full-1",
+                "values": {
+                    FIELD_TITLE: "[계획] 일간 업무 보고",
+                    FIELD_WORK_DATE: "20261210",
+                    FIELD_ASSIGNEES: [{"id": "1001", "fullName": "홍길동 과장"}],
+                    FIELD_CATEGORY: 5,
+                    "_pw15689j9": 2,
+                    FIELD_STATUS: 1,
+                    FIELD_HOURS: 0.5,
+                    FIELD_CONTENT: multiline_content,
+                    FIELD_PLAN_TITLES: ["내부 업무"],
+                    FIELD_PLAN_DETAILS: ["기존 계획"],
+                    FIELD_PLAN_HOURS: [1.0],
+                    FIELD_PLAN_STATUS: [1],
+                },
+            }
+        ]
+    )
+    svc_upd = _seed_service_with_catalog(tmp_path / "upd", api_client=api)
+    upd = svc_upd.draft_update_worklog(
+        "doc-full-1",
+        {
+            "content": updated_content,
+            "planned_next_items": [
+                {"title": "내부 업무", "detail": "신규 보완 계획", "expected_hours": 1.5, "goal_status": "진행중"}
+            ],
+        },
+    )
+    upd_preview = upd["telegram_preview"]
+    assert "[업무내용] 변경" in upd_preview
+    assert multiline_content in upd_preview
+    assert updated_content in upd_preview
+    assert "1) 내부 업무 — 기존 계획" in upd_preview
+    assert "1) 내부 업무 — 신규 보완 계획 (예상: 1.5H, 목표: 진행중)" in upd_preview
+    assert "(이하 생략)" not in upd_preview

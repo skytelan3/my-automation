@@ -480,6 +480,21 @@ class TelegramService:
             error=f"OTP 입력 시간({timeout_seconds}초) 초과",
         )
 
+    def _send_approval_prompt(
+        self,
+        summary: str,
+        reply_markup: dict[str, Any],
+        chat_id: int,
+    ) -> TelegramSendResult:
+        chunks = split_telegram_text(summary, max_len=3800) or ["승인 요청"]
+        for extra_chunk in chunks[:-1]:
+            self.send_message(extra_chunk, chat_id=chat_id)
+        return self.send_message(
+            chunks[-1],
+            reply_markup=reply_markup,
+            chat_id=chat_id,
+        )
+
     def _request_approval_via_broker(
         self,
         summary: str,
@@ -494,7 +509,7 @@ class TelegramService:
         request_id = self._request_id_factory()
         approve_data = f"approve:{request_id}"
         reject_data = f"reject:{request_id}"
-        sent = self.send_message(
+        sent = self._send_approval_prompt(
             summary,
             reply_markup={
                 "inline_keyboard": [
@@ -731,7 +746,7 @@ class TelegramService:
         reject_data = f"reject:{request_id}"
 
         offset = self.flush_updates()
-        sent = self.send_message(
+        sent = self._send_approval_prompt(
             summary,
             reply_markup={
                 "inline_keyboard": [
