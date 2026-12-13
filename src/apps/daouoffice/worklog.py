@@ -247,6 +247,21 @@ class _DaouOfficeApiClient:
                 raise DaouOfficeWorklogError(f"다우오피스 API 등록 실패 ({path}): {exc}") from exc
         return self._parse_response(resp, path)
 
+    def put_json(self, path: str, payload: dict[str, Any]) -> dict[str, Any]:
+        """Issue an authenticated PUT JSON request and decode JSON."""
+        url = f"{self.origin}{path}"
+        with self._new_session() as sess:
+            try:
+                resp = sess.put(
+                    url,
+                    json=payload,
+                    timeout=20.0,
+                    allow_redirects=False,
+                )
+            except requests.RequestException as exc:
+                raise DaouOfficeWorklogError(f"다우오피스 API 수정 실패 ({path}): {exc}") from exc
+        return self._parse_response(resp, path)
+
 
 class DaouOfficeWorklogService:
     """Service for syncing reference catalogs, querying team worklogs, and drafting/submitting worklogs."""
@@ -1018,6 +1033,7 @@ class DaouOfficeWorklogService:
         return {
             "ok": True,
             "draft_id": draft_id,
+            "action": "create",
             "owner_user_id": self.context.user_id if self.context is not None else "master",
             "status": "pending",
             "item_count": len(summaries),
@@ -1027,12 +1043,387 @@ class DaouOfficeWorklogService:
             "telegram_preview": telegram_preview,
         }
 
+    @staticmethod
+    def _format_update_preview(
+        draft_id: str,
+        doc_id: str,
+        title: str,
+        work_date: str | None,
+        changes: list[dict[str, Any]],
+    ) -> str:
+        lines = [
+            f"✏️ [다우오피스 업무 이력 수정 승인 요청] ({draft_id})",
+            f"대상: [{work_date or '-'}] {title} (문서 ID: {doc_id})",
+            "",
+        ]
+        for ch in changes:
+            lines.append(f"• {ch['label']}: `{ch['before']}` → `{ch['after']}`")
+        lines.append("")
+        lines.append("위 내용으로 수정을 진행할까요?")
+        text = "\n".join(lines)
+        if len(text) > 3800:
+            text = text[:3790] + "\n... (이하 생략)"
+        return text
+
+    @staticmethod
+    def _compute_update_changes(
+        before: dict[str, Any], after: dict[str, Any]
+    ) -> list[dict[str, Any]]:
+        def _sub_str(item: dict[str, Any]) -> str:
+            subs = item.get("sub_categories") or []
+            return " > ".join(s.get("label") or "" for s in subs if s.get("label")) or "-"
+
+        def _val_str(v: Any) -> str:
+            if v is None or v == "":
+                return "-"
+            if isinstance(v, list):
+                return ", ".join(str(x) for x in v) if v else "-"
+            return str(v)
+
+        tracked: list[tuple[str, str, Any, Any]] = [
+            ("title", "업무명", _val_str(before.get("title")), _val_str(after.get("title"))),
+            ("keyword", "Keyword", _val_str(before.get("keyword")), _val_str(after.get("keyword"))),
+            ("category", "업무구분", _val_str(before.get("category")), _val_str(after.get("category"))),
+            ("sub_categories", "하위구분", _sub_str(before), _sub_str(after)),
+            ("status", "상태", _val_str(before.get("status")), _val_str(after.get("status"))),
+            ("progress", "진행률(%)", _val_str(before.get("progress")), _val_str(after.get("progress"))),
+            ("hours", "소요시간(H)", _val_str(before.get("hours")), _val_str(after.get("hours"))),
+            ("work_date", "업무날짜", _val_str(before.get("date")), _val_str(after.get("date"))),
+            ("due_date", "계획완료일", _val_str(before.get("due_date")), _val_str(after.get("due_date"))),
+            ("work_type", "근무형태", _val_str(before.get("work_type")), _val_str(after.get("work_type"))),
+            ("assignees", "수행자", _val_str(before.get("assignees")), _val_str(after.get("assignees"))),
+            ("req_depts", "요청부서", _val_str(before.get("req_depts")), _val_str(after.get("req_depts"))),
+            ("req_users", "요청자", _val_str(before.get("req_users")), _val_str(after.get("req_users"))),
+            ("req_note", "요청내용", _val_str(before.get("req_note")), _val_str(after.get("req_note"))),
+            ("content", "업무내용", _val_str(before.get("content")), _val_str(after.get("content"))),
+            ("remaining", "잔여업무", _val_str(before.get("remaining")), _val_str(after.get("remaining"))),
+        ]
+        changes: list[dict[str, Any]] = []
+        for field_key, label, old_v, new_v in tracked:
+            if old_v != new_v:
+                changes.append(
+                    {
+                        "field": field_key,
+                        "label": label,
+                        "before": old_v[:160],
+                        "after": new_v[:160],
+                    }
+                )
+        if before.get("planned_next_items") != after.get("planned_next_items"):
+            old_p = len(before.get("planned_next_items") or [])
+            new_p = len(after.get("planned_next_items") or [])
+            changes.append(
+                {
+                    "field": "planned_next_items",
+                    "label": "명일 예정 업무(표)",
+                    "before": f"{old_p}건",
+                    "after": f"{new_p}건",
+                }
+            )
+        return changes
+
+    def draft_update_worklog(
+        self,
+        doc_id: str,
+        updates: dict[str, Any],
+        auto_plan_prefix: bool = True,
+    ) -> dict[str, Any]:
+        """Fetch an existing worklog doc, patch fields cleanly, and save a dry-run update draft."""
+        cleaned_doc_id = str(doc_id or "").strip()
+        if not cleaned_doc_id:
+            raise ValueError("수정할 문서 ID(doc_id)가 필요합니다.")
+        if not isinstance(updates, dict) or not updates:
+            raise ValueError("수정할 필드(updates dict)가 비어 있습니다.")
+
+        catalog = self._ensure_catalog()
+        client = self._get_client()
+        raw = client.get_json(f"/gw/api/works/applets/{self.applet_id}/docs/{cleaned_doc_id}")
+        doc_data = raw.get("data")
+        if not isinstance(doc_data, dict):
+            raise DaouOfficeWorklogError(
+                f"문서({cleaned_doc_id}) 데이터를 불러오지 못했습니다."
+            )
+
+        orig_values = dict(doc_data.get("values") or {})
+        if not orig_values:
+            # Some test stubs return fields at top-level or inside values
+            orig_values = {k: v for k, v in doc_data.items() if k.startswith("_")}
+
+        # RBAC: non-master users can only edit docs where they are an assignee
+        if self.context is not None and not self.context.is_master:
+            self_member = self._resolve_self_member_for_user(catalog, self.context)
+            self_id = str(self_member.get("id") or "")
+            existing_assignee_ids = {
+                str(u.get("id") or "")
+                for u in (orig_values.get(FIELD_ASSIGNEES) or [])
+                if isinstance(u, dict)
+            }
+            if self_id not in existing_assignee_ids:
+                raise PermissionDeniedError(
+                    "일반 사용자는 본인이 수행자인 업무 이력만 수정할 수 있습니다."
+                )
+            if "assignees" in updates and updates["assignees"] is not None:
+                req_members = resolve_members(catalog, list(updates["assignees"]))
+                for req_m in req_members:
+                    if str(req_m.get("id") or "") != self_id:
+                        raise PermissionDeniedError(
+                            "일반 사용자는 수행자를 타인으로 변경할 수 없습니다."
+                        )
+
+        new_values = dict(orig_values)
+        warnings: list[str] = []
+
+        if "title" in updates and updates["title"] is not None:
+            new_title = str(updates["title"]).strip()
+            if not new_title:
+                raise ValueError("'title'(업무명)은 비울 수 없습니다.")
+            new_values[FIELD_TITLE] = new_title
+
+        if "keyword" in updates:
+            kw_raw = updates["keyword"]
+            new_values[FIELD_KEYWORD] = str(kw_raw).strip() if kw_raw else None
+
+        category_changed = False
+        if "category" in updates and updates["category"] is not None:
+            new_cat_code, _ = resolve_option(catalog, FIELD_CATEGORY, updates["category"])
+            old_cat_code = str(orig_values.get(FIELD_CATEGORY) or "")
+            if new_cat_code != old_cat_code:
+                category_changed = True
+                for sub_cid in ALL_SUBCATEGORY_CIDS:
+                    new_values[sub_cid] = None
+            new_values[FIELD_CATEGORY] = new_cat_code
+
+        effective_cat_code = str(
+            new_values.get(FIELD_CATEGORY)
+            if new_values.get(FIELD_CATEGORY) is not None
+            else ""
+        )
+        sub_cids = CATEGORY_SUBFIELD_MAP.get(effective_cat_code, [])
+        fields_meta = catalog.get("fields") or {}
+
+        if sub_cids:
+            primary_cid = sub_cids[0]
+            primary_meta = fields_meta.get(primary_cid) or {}
+            if "sub_category" in updates:
+                sub_val = updates["sub_category"]
+                if sub_val is None or str(sub_val).strip() == "":
+                    new_values[primary_cid] = None
+                else:
+                    s_code, _ = resolve_option(catalog, primary_cid, sub_val)
+                    new_values[primary_cid] = s_code
+            elif category_changed and primary_meta.get("required"):
+                allowed = ", ".join(o["label"] for o in (primary_meta.get("active_options") or []))
+                raise ValueError(
+                    f"업무구분 변경 시 하위 구분('{primary_meta.get('label')}')이 필수입니다. "
+                    f"선택 가능: [{allowed}]"
+                )
+
+            if len(sub_cids) > 1 and "sub_category_2" in updates:
+                sec_cid = sub_cids[1]
+                sub2_val = updates["sub_category_2"]
+                if sub2_val is None or str(sub2_val).strip() == "":
+                    new_values[sec_cid] = None
+                else:
+                    s2_code, _ = resolve_option(catalog, sec_cid, sub2_val)
+                    new_values[sec_cid] = s2_code
+        elif updates.get("sub_category") or updates.get("sub_category_2"):
+            warnings.append("선택한 업무구분에는 하위 구분 필드가 없습니다.")
+
+        if "status" in updates and updates["status"] is not None:
+            st_code, st_label = resolve_option(catalog, FIELD_STATUS, updates["status"])
+            new_values[FIELD_STATUS] = st_code
+            if st_label == "종료" and "progress" not in updates:
+                new_values[FIELD_PROGRESS] = None
+
+        if "progress" in updates:
+            p_raw = updates["progress"]
+            if p_raw is None or p_raw == "":
+                new_values[FIELD_PROGRESS] = None
+            else:
+                p_int = int(p_raw)
+                if not (0 <= p_int <= 100):
+                    raise ValueError("'progress'는 0~100 사이여야 합니다.")
+                new_values[FIELD_PROGRESS] = p_int
+
+        if "hours" in updates:
+            h_raw = updates["hours"]
+            if h_raw is None or h_raw == "":
+                new_values[FIELD_HOURS] = None
+            else:
+                h_float = float(h_raw)
+                if not (0 <= h_float <= 24):
+                    raise ValueError("'hours'는 0~24 사이여야 합니다.")
+                new_values[FIELD_HOURS] = h_float
+
+        if "work_date" in updates and updates["work_date"] is not None:
+            new_values[FIELD_WORK_DATE] = _parse_date(str(updates["work_date"])).strftime("%Y%m%d")
+
+        if "due_date" in updates:
+            d_raw = updates["due_date"]
+            new_values[FIELD_DUE_DATE] = (
+                _parse_date(str(d_raw)).strftime("%Y%m%d") if d_raw else None
+            )
+
+        if "work_type" in updates and updates["work_type"] is not None:
+            wt_code, _ = resolve_option(catalog, FIELD_WORK_TYPE, updates["work_type"])
+            new_values[FIELD_WORK_TYPE] = wt_code
+
+        if "assignees" in updates and updates["assignees"] is not None:
+            matched_assignees = resolve_members(catalog, list(updates["assignees"]))
+            new_values[FIELD_ASSIGNEES] = [to_works_user_payload(u) for u in matched_assignees]
+
+        if "requester_names" in updates:
+            req_entries: list[dict[str, Any]] = []
+            for rname in updates["requester_names"] or []:
+                if str(rname).strip():
+                    req_entries.append(resolve_single_contact(catalog, str(rname)))
+            new_values[FIELD_REQ_USERS] = [to_works_user_payload(u) for u in req_entries] or None
+            if "requester_depts" not in updates and req_entries:
+                auto_depts: list[dict[str, Any]] = []
+                seen_dids: set[str] = set()
+                for u in req_entries:
+                    did = u.get("dept_id")
+                    dname = u.get("dept_name")
+                    if did and dname and str(did) not in seen_dids:
+                        seen_dids.add(str(did))
+                        matched_dept = next(
+                            (d for d in (catalog.get("departments") or []) if str(d.get("id")) == str(did)),
+                            {"id": str(did), "name": dname},
+                        )
+                        auto_depts.append(matched_dept)
+                new_values[FIELD_REQ_DEPTS] = [to_works_dept_payload(d) for d in auto_depts] or None
+
+        if "requester_depts" in updates:
+            dept_entries = [
+                resolve_single_department(catalog, str(dname))
+                for dname in (updates["requester_depts"] or [])
+                if str(dname).strip()
+            ]
+            new_values[FIELD_REQ_DEPTS] = [to_works_dept_payload(d) for d in dept_entries] or None
+
+        if "req_note" in updates:
+            rn = updates["req_note"]
+            new_values[FIELD_REQ_NOTE] = str(rn).strip() if rn else None
+
+        if "content" in updates and updates["content"] is not None:
+            new_content = str(updates["content"]).strip()
+            if not new_content:
+                raise ValueError("'content'(업무내용)는 비울 수 없습니다.")
+            new_values[FIELD_CONTENT] = new_content
+
+        if "remaining" in updates:
+            rem = updates["remaining"]
+            new_values[FIELD_REMAINING] = str(rem).strip() if rem else None
+
+        if "estimated_mh" in updates:
+            emh = updates["estimated_mh"]
+            new_values[FIELD_EST_MH] = float(emh) if emh not in (None, "") else None
+
+        if "planned_next_items" in updates:
+            plan_titles: list[str] = []
+            plan_details: list[str] = []
+            plan_hours: list[float | None] = []
+            plan_statuses: list[str] = []
+            for p_item in updates["planned_next_items"] or []:
+                if not isinstance(p_item, dict):
+                    raise ValueError("planned_next_items 원소는 객체여야 합니다.")
+                p_title = str(p_item.get("title") or "").strip()
+                p_detail = str(p_item.get("detail") or "").strip()
+                if not p_title or not p_detail:
+                    raise ValueError("예정 업무(planned_next_items)는 title과 detail이 필요합니다.")
+                p_hr_raw = p_item.get("expected_hours")
+                p_hr = float(p_hr_raw) if p_hr_raw not in (None, "") else None
+                p_goal_code, _ = resolve_option(
+                    catalog, FIELD_PLAN_STATUS, p_item.get("goal_status") or "진행중"
+                )
+                plan_titles.append(p_title)
+                plan_details.append(p_detail)
+                plan_hours.append(p_hr)
+                plan_statuses.append(p_goal_code)
+            new_values[FIELD_PLAN_TITLES] = plan_titles or [None]
+            new_values[FIELD_PLAN_DETAILS] = plan_details or [None]
+            new_values[FIELD_PLAN_HOURS] = plan_hours or [None]
+            new_values[FIELD_PLAN_STATUS] = plan_statuses or [None]
+
+        cur_title = str(new_values.get(FIELD_TITLE) or "").strip()
+        has_plans = any(bool(x) for x in (new_values.get(FIELD_PLAN_TITLES) or []))
+        if (
+            auto_plan_prefix
+            and (bool(updates.get("is_plan")) or has_plans)
+            and cur_title
+            and not cur_title.startswith("[계획]")
+        ):
+            new_values[FIELD_TITLE] = f"[계획] {cur_title}"
+
+        before_summary = self._decode_doc(
+            catalog,
+            {"id": cleaned_doc_id, "values": orig_values},
+            detail_doc={"id": cleaned_doc_id, "values": orig_values},
+        )
+        after_summary = self._decode_doc(
+            catalog,
+            {"id": cleaned_doc_id, "values": new_values},
+            detail_doc={"id": cleaned_doc_id, "values": new_values},
+        )
+        changes = self._compute_update_changes(before_summary, after_summary)
+        if not changes:
+            raise ValueError("기존 문서와 달라진 항목이 없습니다.")
+
+        put_payload = dict(doc_data)
+        put_payload["appletId"] = put_payload.get("appletId") or self.applet_id
+        put_payload["id"] = cleaned_doc_id
+        put_payload["values"] = new_values
+        for k, v in new_values.items():
+            if k in put_payload:
+                put_payload[k] = v
+
+        draft_id = f"wl-upd-{uuid.uuid4().hex[:8]}"
+        preview = self._format_update_preview(
+            draft_id=draft_id,
+            doc_id=cleaned_doc_id,
+            title=str(after_summary.get("title") or cleaned_doc_id),
+            work_date=after_summary.get("date"),
+            changes=changes,
+        )
+
+        drafts = self._load_drafts()
+        drafts[draft_id] = {
+            "draft_id": draft_id,
+            "action": "update",
+            "doc_id": cleaned_doc_id,
+            "owner_user_id": self.context.user_id if self.context is not None else "master",
+            "status": "pending",
+            "created_at": datetime.now(tz=timezone.utc).isoformat(),
+            "title": after_summary.get("title"),
+            "changes": changes,
+            "warnings": warnings,
+            "telegram_preview": preview,
+            "before": before_summary,
+            "after": after_summary,
+            "put_payload": put_payload,
+        }
+        self._save_drafts(drafts)
+
+        return {
+            "ok": True,
+            "draft_id": draft_id,
+            "action": "update",
+            "doc_id": cleaned_doc_id,
+            "owner_user_id": self.context.user_id if self.context is not None else "master",
+            "status": "pending",
+            "changes": changes,
+            "before": before_summary,
+            "after": after_summary,
+            "warnings": warnings,
+            "telegram_preview": preview,
+        }
+
     def submit_worklog_draft(
         self,
         draft_id: str,
         approval_timeout_seconds: int = 300,
     ) -> dict[str, Any]:
-        """Request approval on the caller's channel for a pending draft and POST to DaouOffice upon approval."""
+        """Request approval on the caller's channel and POST/PUT to DaouOffice upon approval."""
         drafts = self._load_drafts()
         draft = drafts.get(draft_id)
         if not isinstance(draft, dict):
@@ -1085,6 +1476,45 @@ class DaouOfficeWorklogService:
 
         client = self._get_client()
         origin = extract_origin(self.cfg.daouoffice_login_url)
+
+        if draft.get("action") == "update":
+            target_doc_id = str(draft.get("doc_id") or "")
+            put_payload = draft.get("put_payload")
+            if not target_doc_id or not isinstance(put_payload, dict):
+                raise DaouOfficeWorklogError(f"수정 초안({draft_id}) 데이터가 손상되었습니다.")
+            client.put_json(
+                f"/gw/api/works/applets/{self.applet_id}/docs/{target_doc_id}",
+                put_payload,
+            )
+            doc_url = f"{origin}/gw/app/works/applet/{self.applet_id}/doc/{target_doc_id}"
+            draft["status"] = "submitted"
+            draft["updated_at"] = datetime.now(tz=timezone.utc).isoformat()
+            draft["updated_docs"] = [
+                {
+                    "title": draft.get("title") or target_doc_id,
+                    "doc_id": target_doc_id,
+                    "doc_url": doc_url,
+                }
+            ]
+            self._save_drafts(drafts)
+            try:
+                channel.send_message(
+                    f"✅ 다우오피스 업무 이력 수정 완료 ({draft_id})\n"
+                    f"• 문서: {draft.get('title') or target_doc_id} ({target_doc_id})"
+                )
+            except ChannelError as exc:
+                logger.debug("Best-effort update notification failed: %s", exc)
+            return {
+                "ok": True,
+                "approved": True,
+                "decision": "approved",
+                "action": "update",
+                "draft_id": draft_id,
+                "doc_id": target_doc_id,
+                "doc_url": doc_url,
+                "changes": draft.get("changes") or [],
+            }
+
         created_docs: list[dict[str, Any]] = []
         errors: list[str] = []
 

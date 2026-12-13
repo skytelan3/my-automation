@@ -243,6 +243,26 @@ def daouoffice_draft_worklog(
 
 
 @mcp.tool()
+def daouoffice_draft_update_worklog(
+    doc_id: str,
+    updates: dict[str, Any],
+    auto_plan_prefix: bool = True,
+) -> dict[str, Any]:
+    """Fetch an existing DaouOffice worklog doc and create an approval-gated update draft (own docs only for non-master)."""
+    try:
+        cfg = load_config()
+        ctx = _current_context(cfg)
+        service = DaouOfficeWorklogService(cfg, context=ctx)
+        return service.draft_update_worklog(
+            doc_id=doc_id, updates=updates, auto_plan_prefix=auto_plan_prefix
+        )
+    except PermissionDeniedError as exc:
+        return {"ok": False, "error": str(exc), "permission_denied": True}
+    except (PermissionError, FileNotFoundError, ValueError, DaouOfficeWorklogError, RuntimeError) as exc:
+        return {"ok": False, "error": str(exc)}
+
+
+@mcp.tool()
 def daouoffice_submit_worklog(
     draft_id: str,
     approval_timeout_seconds: int = 300,

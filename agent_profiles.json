@@ -27,7 +27,11 @@
         "카탈로그",
         "초안"
       ],
-      "extra_instructions": "업무 이력 등록·조회 전용 고속 모드입니다. 불필요한 설명을 줄이고 daouoffice_get_catalog → daouoffice_draft_worklog → daouoffice_submit_worklog 절차를 즉시 수행하세요."
+      "instructions_files": [
+        "profiles/worklog_guidelines.md",
+        "local:state/daouoffice/worklog_playbook.md"
+      ],
+      "extra_instructions": "업무 이력 등록·수정·조회 전용 고속 모드입니다. 위 지침을 엄격히 준수하고 daouoffice_get_catalog → daouoffice_draft_worklog(또는 daouoffice_draft_update_worklog) → daouoffice_submit_worklog 절차를 즉시 수행하세요."
     },
     "report": {
       "display_name": "보고서·분석 (고품질)",
@@ -55,6 +59,10 @@
         "주간 보고",
         "월간 보고",
         "리포트"
+      ],
+      "instructions_files": [
+        "profiles/worklog_guidelines.md",
+        "local:state/daouoffice/worklog_playbook.md"
       ],
       "extra_instructions": "보고서·분석 모드입니다. 팀원별 업무 시간, 카테고리 분포, 미작성자 및 핵심 이슈를 구조화해 정리하세요."
     },

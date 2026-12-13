@@ -16,15 +16,15 @@
 
 - **소스 코드** (`C:\Users\skyte\github\my-automation`): GitHub 버전 관리 대상 (비밀정보·가상환경·`users.json` 절대 저장 금지)
   - `src/core/config.py`: 런타임 경로(`%LOCALAPPDATA%\my_automation`), 공용 앱 state(`state/<app>`), 사용자별 격리 state(`state/users/<user_id>/`) 관리
-  - `src/core/profiles.py` & `agent_profiles.json`: 작업 유형별 사전 정의 에이전트 프로필(`worklog`/`report`/`default`) 및 모델·지침 라우팅
+  - `src/core/profiles.py` & `agent_profiles.json` & `profiles/worklog_guidelines.md`: 작업 유형별 사전 정의 에이전트 프로필(`worklog`/`report`/`default`) 및 표준 업무 이력 지침 자동 로드
   - `src/core/identity.py` / `src/core/authz.py`: `UserRegistry`(`users.json`), `RequestContext`, RBAC(`PermissionDeniedError`)
   - `src/core/vault.py`: 범용 GCP Secret Manager 연동 (`__repr__` 마스킹, 평문 비밀 AI 노출 차단)
   - `src/core/broker.py` (`telegram_broker.py` 호환): `(channel, user_id, target_id)` 단위 파일 기반 상호작용 브로커
   - `src/core/channels/`: 채널 추상화(`InteractionChannel`, `ChannelAdapter`, `BoundChannel`), `TelegramChannelAdapter`, `SlackChannelAdapter`(Socket Mode · Block Kit · Modal OTP), `ChannelRouter`
   - `src/core/telegram.py`: Telegram Bot API 클라이언트 (OTP 입력 자동 삭제, 인라인 승인 버튼, 브로커 연동)
   - `src/core/gateway.py` (`telegram_bridge.py` 호환): 멀티채널·멀티유저 `AutomationGateway` & `AgyCliBackend` (`agy` CLI 백엔드)
-  - `src/apps/daouoffice/`: 다우오피스 2FA 로그인(`auth.py`), 로컬 기준 정보 캐시(`catalog.py`), 팀원 업무 조회·초안·승인 등록(`worklog.py`)
-  - `src/mcp_server.py`: Antigravity Stdio MCP 서버 (`my-automation`, 도구 12종)
+  - `src/apps/daouoffice/`: 다우오피스 2FA 로그인(`auth.py`), 로컬 기준 정보 캐시(`catalog.py`), 팀원 업무 조회·초안·수정·승인 등록(`worklog.py`)
+  - `src/mcp_server.py`: Antigravity Stdio MCP 서버 (`my-automation`, 도구 13종)
   - `cli.py`: 로컬 점검·사용자 관리·게이트웨이 실행 CLI
 - **런타임 데이터** (`C:\Users\skyte\AppData\Local\my_automation\`):
   - `.venv\`: Python 가상환경

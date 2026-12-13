@@ -937,10 +937,20 @@ def test_agent_profiles_routing_override_and_gateway_isolation(tmp_path: Path) -
     cred_path = rt_dir / "gcp-sa-key.json"
     cred_path.write_text('{"type": "service_account"}', encoding="utf-8")
 
-    # Copy real repo agent_profiles.json into proj_dir and add a local override
-    repo_profiles = Path(__file__).resolve().parent.parent / "agent_profiles.json"
+    # Copy real repo agent_profiles.json & profiles/ into proj_dir and add a local override
+    repo_root = Path(__file__).resolve().parent.parent
+    repo_profiles = repo_root / "agent_profiles.json"
     (proj_dir / "agent_profiles.json").write_text(
         repo_profiles.read_text(encoding="utf-8"), encoding="utf-8"
+    )
+    (proj_dir / "profiles").mkdir(parents=True, exist_ok=True)
+    (proj_dir / "profiles" / "worklog_guidelines.md").write_text(
+        (repo_root / "profiles" / "worklog_guidelines.md").read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
+    (rt_dir / "state" / "daouoffice").mkdir(parents=True, exist_ok=True)
+    (rt_dir / "state" / "daouoffice" / "worklog_playbook.md").write_text(
+        "로컬 추가 플레이북 규칙", encoding="utf-8"
     )
     (rt_dir / "agent_profiles.json").write_text(
         json.dumps(
@@ -955,6 +965,10 @@ def test_agent_profiles_routing_override_and_gateway_isolation(tmp_path: Path) -
                         "priority": 10,
                         "aliases": ["worklog", "업무", "등록"],
                         "auto_match_keywords": ["업무 이력", "일감 이관"],
+                        "instructions_files": [
+                            "profiles/worklog_guidelines.md",
+                            "local:state/daouoffice/worklog_playbook.md",
+                        ],
                     }
                 },
             },
@@ -1005,12 +1019,14 @@ def test_agent_profiles_routing_override_and_gateway_isolation(tmp_path: Path) -
     assert prof_d.model == "gemini-4-carbon-low"
     assert reason_d == "default"
 
-    # 6. AgyCliBackend passes profile model/effort/agent (CLI --model still overrides)
-    backend = AgyCliBackend(proj_dir, agy_executable="agy")
+    # 6. AgyCliBackend passes profile model/effort/agent and guideline files (CLI --model overrides)
+    backend = AgyCliBackend(proj_dir, agy_executable="agy", cfg=cfg)
     cmd = backend.build_command("테스트", profile=prof_w)
     assert cmd[cmd.index("--model") + 1] == "gemini-4-hydrogen-low"
     assert cmd[cmd.index("--effort") + 1] == "low"
     assert cmd[cmd.index("--agent") + 1] == "worklog-fast"
+    assert "`Keyword` 필수 기재 규칙" in cmd[-1]
+    assert "로컬 추가 플레이북 규칙" in cmd[-1]
 
     override_backend = AgyCliBackend(proj_dir, agy_executable="agy", model="custom-top")
     cmd_override = override_backend.build_command("테스트", profile=prof_w)

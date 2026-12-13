@@ -38,6 +38,7 @@ class AgentProfile:
     aliases: tuple[str, ...] = ()
     auto_match_keywords: tuple[str, ...] = ()
     extra_instructions: str = ""
+    instructions_files: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         norm_name = validate_profile_name(self.name)
@@ -90,6 +91,45 @@ class AgentProfile:
             ),
         )
         object.__setattr__(self, "extra_instructions", (self.extra_instructions or "").strip())
+        object.__setattr__(
+            self,
+            "instructions_files",
+            tuple(str(f).strip() for f in (self.instructions_files or ()) if str(f).strip()),
+        )
+
+    def load_instructions(
+        self,
+        cfg: AppConfig | None = None,
+        project_dir: Path | None = None,
+    ) -> str:
+        """Load inline extra_instructions plus any configured repo/local guideline files."""
+        parts: list[str] = []
+        if self.extra_instructions:
+            parts.append(self.extra_instructions)
+
+        resolved_proj = cfg.project_dir if cfg is not None else project_dir
+        resolved_rt = cfg.runtime_dir if cfg is not None else None
+        for entry in self.instructions_files:
+            cleaned = entry.strip()
+            if not cleaned:
+                continue
+            target_path: Path | None = None
+            if cleaned.startswith("local:"):
+                rel = cleaned[len("local:") :].strip().replace("\\", "/").lstrip("/")
+                if resolved_rt is not None and rel and ".." not in rel.split("/"):
+                    target_path = resolved_rt / rel
+            else:
+                rel = cleaned.replace("\\", "/").lstrip("/")
+                if resolved_proj is not None and rel and ".." not in rel.split("/"):
+                    target_path = resolved_proj / rel
+            if target_path is not None and target_path.is_file():
+                try:
+                    content = target_path.read_text(encoding="utf-8").strip()
+                except OSError:
+                    continue
+                if content:
+                    parts.append(content)
+        return "\n\n".join(parts)
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize profile to JSON-compatible dictionary."""
@@ -118,6 +158,7 @@ class AgentProfile:
             aliases=tuple(data.get("aliases") or ()),
             auto_match_keywords=tuple(data.get("auto_match_keywords") or ()),
             extra_instructions=str(data.get("extra_instructions") or ""),
+            instructions_files=tuple(data.get("instructions_files") or ()),
         )
 
 

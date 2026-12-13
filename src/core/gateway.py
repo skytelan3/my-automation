@@ -75,6 +75,8 @@ def _parse_builtin_command(text: str) -> str | None:
 def _build_system_preface(
     context: RequestContext | None = None,
     profile: AgentProfile | None = None,
+    cfg: AppConfig | None = None,
+    project_dir: Path | None = None,
 ) -> str:
     if context is None:
         channel_label = "telegram"
@@ -103,8 +105,9 @@ def _build_system_preface(
     extra_inst = ""
     if profile is not None:
         profile_line = f"- 에이전트 프로필: {profile.display_name} (`{profile.name}`)\n"
-        if profile.extra_instructions:
-            extra_inst = f"\n[프로필 지침] {profile.extra_instructions}\n"
+        loaded_inst = profile.load_instructions(cfg=cfg, project_dir=project_dir)
+        if loaded_inst:
+            extra_inst = f"\n[프로필 지침]\n{loaded_inst}\n"
 
     return (
         f"[{channel_label.upper()} 게이트웨이 요청] 이 메시지는 사용자의 {channel_label} 채널에서 전달되었습니다.\n"
@@ -112,9 +115,9 @@ def _build_system_preface(
         f"{rbac_line}"
         f"{profile_line}"
         "한국어로 간결하고 명확하게 답변해 주세요. "
-        "필요 시 my-automation MCP 도구를 사용하고, 다우오피스 업무 이력 등록/일간 보고 작성 시에는 "
-        "반드시 daouoffice_get_catalog → daouoffice_draft_worklog → daouoffice_submit_worklog "
-        "(채널 승인) 절차를 따르며 비밀번호·쿠키·원본 OTP는 절대 출력하지 마세요."
+        "필요 시 my-automation MCP 도구를 사용하고, 다우오피스 업무 이력 등록·수정·일간 보고 작성 시에는 "
+        "반드시 daouoffice_get_catalog → daouoffice_draft_worklog(또는 daouoffice_draft_update_worklog) → "
+        "daouoffice_submit_worklog(채널 승인) 절차를 따르며 비밀번호·쿠키·원본 OTP는 절대 출력하지 마세요."
         f"{extra_inst}\n\n"
         "사용자 요청:\n"
     )
@@ -184,8 +187,10 @@ class AgyCliBackend:
         allowed_permissions: list[str] | tuple[str, ...] | None = None,
         effort: str | None = None,
         agent: str | None = None,
+        cfg: AppConfig | None = None,
     ) -> None:
         self.project_dir = project_dir
+        self.cfg = cfg
         self._explicit_exe = agy_executable
         self.mode = mode
         self.model = model
@@ -225,7 +230,7 @@ class AgyCliBackend:
         effective_prompt = (
             prompt
             if conversation_id
-            else f"{_build_system_preface(context, profile=profile)}{prompt}"
+            else f"{_build_system_preface(context, profile=profile, cfg=self.cfg, project_dir=self.project_dir)}{prompt}"
         )
         effective_model = self.model or (profile.model if profile else None)
         effective_effort = self.effort or (profile.effort if profile else None)

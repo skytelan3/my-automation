@@ -137,5 +137,6 @@
 ## 6단계: 채널 어댑터 확장 및 신규 서비스 연동 (`src/core/channels/`, `src/apps/<service>/`)
 
 - [x] Slack 어댑터 (`src/core/channels/slack.py` — Socket Mode + Block Kit 승인 버튼 + zero-trace Modal OTP, `cli.py slack-*` / `cli.py gateway --channels slack`) 구현
+- [x] `src/apps/daouoffice/worklog.py` 기존 일감 수정 기능 (`daouoffice_draft_update_worklog` + 승인 후 `PUT` 반영) 및 `profiles/worklog_guidelines.md` 표준 지침 연동
 - [ ] Slack DM & 모달 실기기 E2E 검증 (`cli.py gateway --channels slack`)
 - [ ] 공통 `vault` + `channels` + `gateway` + `identity` 기반 위에 추가 사내 서비스(예: Redmine, Jenkins, 사내 포털 등) 앱 모듈 확장

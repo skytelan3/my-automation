@@ -637,3 +637,117 @@ def test_submit_worklog_draft_approval_reject_and_timeout(tmp_path: Path) -> Non
     assert res_to["decision"] == "timeout"
     assert api_to.posts == []
     assert svc_to._load_drafts()[d_to["draft_id"]]["status"] == "pending"
+
+
+def test_draft_and_submit_update_worklog_with_category_change_and_rbac(
+    tmp_path: Path,
+) -> None:
+    from src.core.authz import PermissionDeniedError
+    from src.core.identity import ROLE_USER, RequestContext
+
+    class _UpdateApiClient:
+        def __init__(self, doc_map: dict[str, dict[str, Any]]) -> None:
+            self._doc_map = doc_map
+            self.puts: list[tuple[str, dict[str, Any]]] = []
+
+        def get_json(self, path: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
+            doc_id = path.rsplit("/", 1)[-1]
+            return {"data": self._doc_map[doc_id]}
+
+        def put_json(self, path: str, payload: dict[str, Any]) -> dict[str, Any]:
+            self.puts.append((path, payload))
+            return {"data": {"id": payload.get("id")}}
+
+    existing_doc = {
+        "appletId": "1518763437272985600",
+        "id": "doc-upd-1",
+        "subFormId": None,
+        "titleCid": "_t4p7n0vym",
+        "privateFlag": False,
+        "values": {
+            FIELD_TITLE: "#12345 보안 점검",
+            FIELD_KEYWORD: None,
+            FIELD_CATEGORY: "1",
+            "_je5xz6khy": "2",
+            "_ujjx41uab": None,
+            FIELD_STATUS: "1",
+            FIELD_PROGRESS: None,
+            FIELD_HOURS: 0.5,
+            FIELD_WORK_DATE: "20261213",
+            FIELD_WORK_TYPE: "0",
+            FIELD_ASSIGNEES: [{"id": "1001", "name": "홍길동", "fullName": "홍길동 과장"}],
+            FIELD_CONTENT: "#12345 보안 점검 내용",
+        },
+    }
+    other_doc = {
+        "appletId": "1518763437272985600",
+        "id": "doc-other-1",
+        "values": {
+            FIELD_TITLE: "타인 업무",
+            FIELD_CATEGORY: "5",
+            "_pw15689j9": "1",
+            FIELD_STATUS: "1",
+            FIELD_HOURS: 1.0,
+            FIELD_WORK_DATE: "20261213",
+            FIELD_WORK_TYPE: "0",
+            FIELD_ASSIGNEES: [{"id": "1002", "name": "김영희", "fullName": "김영희 대리"}],
+            FIELD_CONTENT: "내용",
+        },
+    }
+
+    api = _UpdateApiClient({"doc-upd-1": existing_doc, "doc-other-1": other_doc})
+    tg = _FakeApprovalTelegram(
+        ApprovalResult(ok=True, approved=True, decision="approved", request_id="r-upd")
+    )
+    svc = _seed_service_with_catalog(tmp_path / "master", api_client=api, telegram=tg)
+
+    upd_draft = svc.draft_update_worklog(
+        "doc-upd-1",
+        {
+            "category": "내부 업무",
+            "sub_category": "일반 회의",
+            "keyword": "회의",
+            "hours": 1.0,
+        },
+    )
+    assert upd_draft["ok"] is True
+    assert upd_draft["action"] == "update"
+    changed_fields = {c["field"] for c in upd_draft["changes"]}
+    assert {"category", "sub_categories", "keyword", "hours"} <= changed_fields
+
+    # Category switched from 1 -> 5 so old _je5xz6khy must be cleared to None
+    saved_draft = svc._load_drafts()[upd_draft["draft_id"]]
+    assert saved_draft["put_payload"]["values"]["_je5xz6khy"] is None
+    assert saved_draft["put_payload"]["values"]["_pw15689j9"] == "1"
+
+    submitted = svc.submit_worklog_draft(upd_draft["draft_id"])
+    assert submitted["ok"] is True
+    assert submitted["action"] == "update"
+    assert len(api.puts) == 1
+    assert api.puts[0][0].endswith("/docs/doc-upd-1")
+
+    # Non-master user cannot edit another member's doc, but CAN edit their own doc
+    kim_ctx = RequestContext(
+        user_id="kim",
+        role=ROLE_USER,
+        channel="slack",
+        reply_target="D_KIM",
+        daouoffice_member_id="1002",
+        daouoffice_name="김영희",
+    )
+    kim_svc = DaouOfficeWorklogService(
+        svc.cfg,
+        api_client=api,
+        channel=_FakeApprovalTelegram(
+            ApprovalResult(ok=True, approved=False, decision="rejected", request_id="r-rej")
+        ),
+        context=kim_ctx,
+    )
+    with pytest.raises(PermissionDeniedError):
+        kim_svc.draft_update_worklog("doc-upd-1", {"keyword": "수정시도"})
+
+    kim_upd = kim_svc.draft_update_worklog("doc-other-1", {"keyword": "회의"})
+    assert kim_upd["ok"] is True
+    rej_res = kim_svc.submit_worklog_draft(kim_upd["draft_id"])
+    assert rej_res["decision"] == "rejected"
+    assert len(api.puts) == 1
