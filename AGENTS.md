@@ -12,9 +12,10 @@
 - 작업 시작 시 필요하면 `user_whoami`를 호출해 현재 요청자의 `user_id`, `role`, `channel`, `daouoffice_name`을 확인하세요.
 - **`user` (일반 팀원)**:
   - 팀 전체 업무 이력 조회(`daouoffice_get_team_worklogs`), 기준 정보 조회(`daouoffice_get_catalog`), 세션 상태 확인은 가능합니다.
-  - 업무 이력 등록(`daouoffice_draft_worklog` → `daouoffice_submit_worklog`)은 반드시 **요청자 본인 명의**로만 수행되며, 타인 명의를 지정하거나 `daouoffice_sync_catalog`, `vault_health_check`, `telegram_ask_otp`, `force_relogin`을 호출하면 권한 오류로 차단됩니다.
+  - 업무 이력 등록·수정·삭제(`daouoffice_draft_worklog` / `daouoffice_draft_update_worklog` / `daouoffice_draft_delete_worklog` → `daouoffice_submit_worklog`)는 반드시 **요청자 본인 명의(본인 수행 문서)**로만 수행되며, 타인 명의를 지정하거나 `daouoffice_sync_catalog`, `vault_health_check`, `telegram_ask_otp`, `force_relogin`을 호출하면 권한 오류로 차단됩니다.
+  - 로컬 소스 코드 직접 수정 및 터미널 실행은 게이트웨이(`permissions.deny`)에서 차단됩니다. 팀원이 MCP/자동화 코드 수정·기능 추가를 요청하면 직접 파일을 편집하지 말고 **`request_mcp_code_change(title, details)`**를 호출해 `master` 채널로 허가 및 추가 요구사항을 요청하세요. 승인 시 `master` 권한 작업 큐에서 수정이 자동 실행되고 완료 시 요청 팀원에게도 알림이 전송됩니다.
 - **`master` (관리자)**:
-  - 모든 도구 및 타인 지정 등록, `/sync` 동기화, 강제 재로그인을 수행할 수 있습니다.
+  - 모든 도구 및 타인 지정 등록·수정·삭제, `/sync` 동기화, 강제 재로그인, 코드 직접 수정 및 팀원 MCP 수정 허가(+추가 요구사항 입력)를 수행할 수 있습니다.
 
 ## 3. 다우오피스 업무 이력(`115. 연구개발기획실 DX파트 업무이력관리`) 규칙
 1. **조회(일간·주간·월간)**:
@@ -26,6 +27,7 @@
    - 유관 부서 협업 업무(`유관 부서 협업 검증`)에서 요청 담당자가 언급되면 `daouoffice_get_catalog(section="contacts", query=...)`로 담당자를 조회해 `requester_names`에 전달하세요.
    - 여러 건이 한 번에 입력되면 한 번의 `daouoffice_draft_worklog` 호출에 묶어 초안을 생성하세요.
    - 기존 일감 수정 요청 시 `daouoffice_get_team_worklogs`로 `doc_id`를 조회한 뒤 `daouoffice_draft_update_worklog(doc_id, updates)`로 수정 초안을 생성하세요.
+   - 기존 일감 삭제 요청 시 `daouoffice_get_team_worklogs`로 `doc_id`를 확인한 뒤 `daouoffice_draft_delete_worklog(doc_ids, reason)`로 삭제 초안을 생성하고 `daouoffice_submit_worklog(draft_id)`로 승인 후 삭제하세요.
 3. **`[계획]` 일간 보고 작성 · 조회 · 사후 업데이트 규칙**:
    - 일간 보고 작성, 조회, 또는 업데이트 요청 시 먼저 `daouoffice_get_daily_report_context`를 호출하고 `profiles/daily_report_guidelines.md`를 따릅니다.
    - 일반 팀원(`user`)이 일간 보고 조회를 요청하면 `existing_daily_reports`의 내용과 원문 링크를 안내합니다(미등록 시 안내 후 당일 진행 요약 제공).

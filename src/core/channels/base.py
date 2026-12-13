@@ -48,6 +48,7 @@ class IncomingCallback:
     data: str
     message_id: str | None = None
     is_private: bool = True
+    note: str | None = None
     raw: dict[str, Any] = field(default_factory=dict)
 
 
@@ -108,6 +109,7 @@ class InteractionChannel(Protocol):
         reject_label: str = "❌ 거절",
         target_id: str | None = None,
         user_id: str = "master",
+        allow_note: bool = False,
     ) -> Any: ...
 
 
@@ -176,13 +178,17 @@ class BoundChannel:
         timeout_seconds: int = 300,
         approve_label: str = "✅ 승인",
         reject_label: str = "❌ 거절",
+        allow_note: bool = False,
     ) -> Any:
         """Send an approval prompt with buttons to the bound target."""
-        return self._channel.request_approval(
-            summary=summary,
-            timeout_seconds=timeout_seconds,
-            approve_label=approve_label,
-            reject_label=reject_label,
-            target_id=self.target_id,
-            user_id=self.user_id,
-        )
+        kwargs: dict[str, Any] = {
+            "summary": summary,
+            "timeout_seconds": timeout_seconds,
+            "approve_label": approve_label,
+            "reject_label": reject_label,
+            "target_id": self.target_id,
+            "user_id": self.user_id,
+        }
+        if allow_note:
+            kwargs["allow_note"] = True
+        return self._channel.request_approval(**kwargs)

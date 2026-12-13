@@ -159,7 +159,7 @@ class OtpResult:
 
 @dataclass(frozen=True)
 class ApprovalResult:
-    """Result of an inline-button approval prompt."""
+    """Result of an inline-button approval prompt (with optional reviewer note/instructions)."""
 
     ok: bool
     approved: bool
@@ -167,6 +167,7 @@ class ApprovalResult:
     timed_out: bool = False
     request_id: str = ""
     message_id: int | None = None
+    note: str | None = None
     error: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
@@ -545,6 +546,7 @@ class TelegramService:
                         timed_out=bool(resp.get("timed_out", False)),
                         request_id=request_id,
                         message_id=sent.message_id,
+                        note=resp.get("note"),
                         error=resp.get("error"),
                     )
                 self._sleep_fn(0.25)
@@ -723,6 +725,7 @@ class TelegramService:
         reject_label: str = "❌ 거절",
         chat_id: int | None = None,
         user_id: str = "master",
+        allow_note: bool = False,
     ) -> ApprovalResult:
         """Send an inline-button approval prompt and wait for the user's decision."""
         if not summary or not summary.strip():

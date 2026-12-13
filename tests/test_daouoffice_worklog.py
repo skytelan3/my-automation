@@ -34,6 +34,7 @@ from src.apps.daouoffice.catalog import (
 from src.apps.daouoffice.worklog import (
     DaouOfficeSessionExpiredError,
     DaouOfficeWorklogService,
+    _is_routine_plan_item,
     resolve_date_range,
 )
 from src.core.config import AppConfig
@@ -255,6 +256,12 @@ class _FakeApiClient:
         self.posts.append((path, payload))
         doc_id = f"created-{len(self.posts)}"
         return {"code": "200", "message": "OK", "data": {"id": doc_id}}
+
+    def delete_json(self, path: str, payload: dict[str, Any] | None = None) -> dict[str, Any]:
+        if not hasattr(self, "deletes"):
+            self.deletes: list[str] = []
+        self.deletes.append(path)
+        return {"code": "200", "message": "OK"}
 
 
 class _FakeApprovalTelegram:
@@ -1260,3 +1267,189 @@ def test_keyword_db_inference_and_ambiguous_missing_field_clarification(
     assert missing_by_item[2] == {"hours", "progress", "sub_category_2"}
     assert missing_by_item[3] == {"keyword", "hours"}
     assert 4 not in missing_by_item
+
+
+def test_routine_standing_plans_excluded_from_context_and_drafts(tmp_path: Path) -> None:
+    # 1. Pure routine detector behavior
+    assert _is_routine_plan_item({"title": "유관 부서 협업 검증", "detail": "일감 이관 및 문의 대응"}) is True
+    assert _is_routine_plan_item({"title": "협업", "detail": "문의 대응"}) is True
+    assert _is_routine_plan_item({"title": "유관 부서", "detail": "상시"}) is True
+    assert _is_routine_plan_item({"title": "통합 검증 업무 - 베타 통합 검증(OS)", "detail": "일감 검증"}) is False
+    assert _is_routine_plan_item({"title": "유관 부서 협업 검증", "detail": "#12345 패치 일감 이관"}) is False
+    assert _is_routine_plan_item({"title": "통합 검증 업무 - 성능 검증", "detail": "서버 최소 사양 검증"}) is False
+
+    # 2. get_daily_report_context excludes standing collab plan alongside daily meeting
+    docs = [
+        {
+            "id": "d-routine-1",
+            "values": {
+                FIELD_TITLE: "[계획] 성능 검증 - 서버 최소 사양 검증",
+                FIELD_WORK_DATE: "20261209",
+                FIELD_ASSIGNEES: [{"id": "1001", "fullName": "홍길동 과장"}],
+                FIELD_CATEGORY: 0,
+                "_t6fdejqc0": 3,
+                FIELD_STATUS: 1,
+                FIELD_HOURS: 5.5,
+                FIELD_CONTENT: "서버 최소 사양 검증 수행",
+                FIELD_PLAN_TITLES: [
+                    "내부 업무 - 일반 회의",
+                    "유관 부서 협업 검증",
+                    "통합 검증 업무 - 베타 통합 검증(OS)",
+                ],
+                FIELD_PLAN_DETAILS: [
+                    "DX파트 일간 회의",
+                    "일감 이관 및 문의 대응",
+                    "서버 최소 사양 검증",
+                ],
+                FIELD_PLAN_HOURS: [0.5, None, 2.0],
+                FIELD_PLAN_STATUS: [1, 1, 1],
+            },
+        }
+    ]
+    api = _DailyContextApiClient(docs)
+    svc = _seed_service_with_catalog(tmp_path, api_client=api)
+
+    ctx = svc.get_daily_report_context(reference_date="2026-12-09")
+    hong = next(m for m in ctx["by_member"] if m["full_name"] == "홍길동 과장")
+    assert hong["routine_plans_excluded_count"] == 2
+    assert [p["detail"] for p in hong["planned_next_items"]] == ["서버 최소 사양 검증"]
+
+    # 3. draft_worklogs strips routine items, suppresses [계획] if none remain, and emits exact notice
+    draft = svc.draft_worklogs(
+        [
+            {
+                "title": "정기 회의 및 협업 정리",
+                "category": "내부 업무",
+                "sub_category": "일반 회의",
+                "hours": 1.0,
+                "content": "안건 논의",
+                "planned_next_items": [
+                    {"title": "유관 부서 협업 검증", "detail": "일감 이관 및 문의 대응"}
+                ],
+            },
+            {
+                "title": "통합 검증 수행",
+                "category": "통합 검증 업무",
+                "sub_category": "베타 통합 검증(OS)",
+                "sub_category_2": "검증 계획 업무",
+                "hours": 2.0,
+                "content": "검증 진행",
+                "planned_next_items": [
+                    {"title": "유관 부서 협업 검증", "detail": "문의 대응"},
+                    {"title": "통합 검증 업무 - 베타 통합 검증(OS)", "detail": "일감 검증 100%"},
+                ],
+            },
+        ]
+    )
+    assert draft["needs_clarification"] is False
+    assert len(draft["excluded_routine_plans"]) == 2
+    assert any("상시 업무는 예정 업무에 제외합니다." in w for w in draft["warnings"])
+    assert draft["items"][0]["title"] == "정기 회의 및 협업 정리"
+    assert draft["items"][0]["is_plan"] is False
+    assert draft["items"][0]["planned_next_items"] == []
+    assert draft["items"][1]["title"] == "[계획] 통합 검증 수행"
+    assert [p["detail"] for p in draft["items"][1]["planned_next_items"]] == ["일감 검증 100%"]
+
+    # 4. draft_update_worklog also excludes routine planned_next_items and warns
+    upd = svc.draft_update_worklog(
+        "d-routine-1",
+        {
+            "planned_next_items": [
+                {"title": "유관 부서 협업 검증", "detail": "일감 이관 및 문의 대응"},
+                {"title": "통합 검증 업무 - 베타 통합 검증(OS)", "detail": "신규 보완 100%"},
+            ]
+        },
+    )
+    assert len(upd["excluded_routine_plans"]) == 1
+    assert any("상시 업무는 예정 업무에 제외합니다." in w for w in upd["warnings"])
+    assert "상시 업무는 예정 업무에 제외합니다." in upd["telegram_preview"]
+    assert [p["detail"] for p in upd["after"]["planned_next_items"]] == ["신규 보완 100%"]
+
+
+def test_draft_delete_worklogs_approval_and_non_master_rbac(tmp_path: Path) -> None:
+    from src.core.authz import PermissionDeniedError
+    from src.core.identity import ROLE_USER, RequestContext
+
+    applet = "1518763437272985600"
+    api = _FakeApiClient(
+        {
+            (f"/gw/api/works/applets/{applet}/docs/doc-hong", ""): {
+                "data": {
+                    "id": "doc-hong",
+                    "values": {
+                        FIELD_TITLE: "홍길동 테스트 일감",
+                        FIELD_WORK_DATE: "20261213",
+                        FIELD_CATEGORY: 5,
+                        "_pw15689j9": 1,
+                        FIELD_STATUS: 1,
+                        FIELD_HOURS: 0.5,
+                        FIELD_ASSIGNEES: [{"id": "1001", "name": "홍길동", "position": "과장"}],
+                    },
+                }
+            },
+            (f"/gw/api/works/applets/{applet}/docs/doc-kim", ""): {
+                "data": {
+                    "id": "doc-kim",
+                    "values": {
+                        FIELD_TITLE: "김영희 본인 일감",
+                        FIELD_WORK_DATE: "20261213",
+                        FIELD_CATEGORY: 5,
+                        "_pw15689j9": 1,
+                        FIELD_STATUS: 1,
+                        FIELD_HOURS: 1.0,
+                        FIELD_ASSIGNEES: [{"id": "1002", "name": "김영희", "position": "대리"}],
+                    },
+                }
+            },
+        }
+    )
+
+    # 1. Non-master user 'kim' (member_id=1002) cannot draft delete for Hong's doc
+    kim_ctx = RequestContext(
+        user_id="kim",
+        display_name="김영희 대리",
+        role=ROLE_USER,
+        channel="slack",
+        reply_target="U_KIM",
+        daouoffice_member_id="1002",
+        daouoffice_name="김영희",
+    )
+    tg_approve = _FakeApprovalTelegram(
+        ApprovalResult(ok=True, approved=True, decision="approved", request_id="r-del")
+    )
+    svc_kim = _seed_service_with_catalog(tmp_path, api_client=api, telegram=tg_approve)
+    svc_kim.context = kim_ctx
+
+    with pytest.raises(PermissionDeniedError, match="본인이 수행자인 업무 이력만 삭제"):
+        svc_kim.draft_delete_worklogs(["doc-hong"])
+
+    # 2. Non-master user 'kim' CAN draft & delete her own doc after approval
+    draft_own = svc_kim.draft_delete_worklogs(["doc-kim"], reason="중복 테스트 등록")
+    assert draft_own["ok"] is True
+    assert draft_own["action"] == "delete"
+    assert draft_own["item_count"] == 1
+    assert "중복 테스트 등록" in draft_own["telegram_preview"]
+
+    sub_own = svc_kim.submit_worklog_draft(draft_own["draft_id"])
+    assert sub_own["ok"] is True
+    assert sub_own["action"] == "delete"
+    assert sub_own["deleted_count"] == 1
+    assert api.deletes == [f"/gw/api/works/applets/{applet}/docs/doc-kim"]
+
+    # 3. Master can delete multiple docs (and rejection aborts cleanly without DELETE calls)
+    tg_reject = _FakeApprovalTelegram(
+        ApprovalResult(ok=True, approved=False, decision="rejected", request_id="r-rej")
+    )
+    svc_master_rej = _seed_service_with_catalog(tmp_path, api_client=api, telegram=tg_reject)
+    draft_m_rej = svc_master_rej.draft_delete_worklogs(["doc-hong", "doc-kim"])
+    res_rej = svc_master_rej.submit_worklog_draft(draft_m_rej["draft_id"])
+    assert res_rej["ok"] is False
+    assert res_rej["approved"] is False
+    assert len(api.deletes) == 1  # unchanged
+
+    svc_master_ok = _seed_service_with_catalog(tmp_path, api_client=api, telegram=tg_approve)
+    draft_m_ok = svc_master_ok.draft_delete_worklogs(["doc-hong", "doc-kim"])
+    res_ok = svc_master_ok.submit_worklog_draft(draft_m_ok["draft_id"])
+    assert res_ok["ok"] is True
+    assert res_ok["deleted_count"] == 2
+    assert len(api.deletes) == 3

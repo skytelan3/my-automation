@@ -226,7 +226,9 @@ def test_mcp_server_registers_and_runs_vault_health_check(
     assert "daouoffice_get_catalog" in tool_names
     assert "daouoffice_get_team_worklogs" in tool_names
     assert "daouoffice_draft_worklog" in tool_names
+    assert "daouoffice_draft_delete_worklog" in tool_names
     assert "daouoffice_submit_worklog" in tool_names
+    assert "request_mcp_code_change" in tool_names
 
     result = vault_health_check()
     assert result["ok"] is False

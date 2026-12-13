@@ -101,8 +101,10 @@ def _build_system_preface(
             rbac_line = "- 권한: master (전체 도구 및 타인 지정 등록·동기화·재로그인 가능)\n"
         else:
             rbac_line = (
-                "- 권한: user (팀 전체 조회는 가능하나, 업무 이력 등록/승인은 반드시 본인 명의로만 수행; "
-                "Vault 점검·강제 로그인·카탈로그 동기화·OTP 입력 불가)\n"
+                "- 권한: user (팀 전체 조회는 가능하나, 업무 이력 등록/수정/삭제 승인은 반드시 본인 명의로만 수행; "
+                "로컬 소스 코드 직접 수정·터미널 실행·Vault 점검·강제 로그인·카탈로그 동기화·OTP 입력 불가. "
+                "만약 사용자가 MCP/자동화 기능 추가·코드 수정을 요청하면 직접 파일을 수정하지 말고 "
+                "반드시 `request_mcp_code_change` 도구를 호출해 관리자(master)에게 허가 및 추가 요구사항을 요청하세요.)\n"
             )
 
     profile_line = ""
@@ -119,8 +121,8 @@ def _build_system_preface(
         f"{rbac_line}"
         f"{profile_line}"
         "한국어로 간결하고 명확하게 답변해 주세요. "
-        "필요 시 my-automation MCP 도구를 사용하고, 다우오피스 업무 이력 등록·수정·일간 보고 작성 시에는 "
-        "반드시 daouoffice_get_catalog → daouoffice_draft_worklog(또는 daouoffice_draft_update_worklog) → "
+        "필요 시 my-automation MCP 도구를 사용하고, 다우오피스 업무 이력 등록·수정·삭제·일간 보고 작성 시에는 "
+        "반드시 daouoffice_get_catalog → daouoffice_draft_worklog(또는 daouoffice_draft_update_worklog / daouoffice_draft_delete_worklog) → "
         "daouoffice_submit_worklog(채널 승인) 절차를 따르며 비밀번호·쿠키·원본 OTP는 절대 출력하지 마세요."
         f"{extra_inst}\n\n"
         "사용자 요청:\n"
@@ -190,6 +192,11 @@ def parse_agy_stream_line(line: str) -> dict[str, Any] | None:
 
 
 DEFAULT_AGY_ALLOWED_PERMISSIONS = ("mcp(my-automation/*)",)
+NON_MASTER_DENY_PERMISSIONS = (
+    "write_file(*)",
+    "command(*)",
+    "unsandboxed(*)",
+)
 
 
 class AgyCliBackend:
@@ -274,9 +281,14 @@ class AgyCliBackend:
             cmd.extend(["--effort", effective_effort])
         if effective_agent:
             cmd.extend(["--agent", effective_agent])
+        perms_obj: dict[str, list[str]] = {}
         if effective_perms:
+            perms_obj["allow"] = effective_perms
+        if context is not None and not context.is_master:
+            perms_obj["deny"] = list(NON_MASTER_DENY_PERMISSIONS)
+        if perms_obj:
             settings_payload = json.dumps(
-                {"permissions": {"allow": effective_perms}},
+                {"permissions": perms_obj},
                 separators=(",", ":"),
             )
             cmd.extend(["--settings", settings_payload])
@@ -570,6 +582,7 @@ class AutomationGateway:
         self._workers_lock = threading.Lock()
         self._user_workers: dict[str, _UserWorkerState] = {}
         self._workers_started = False
+        self._delegated_requests_dir = self.cfg.app_state_dir("mcp_change_requests")
 
     def _get_or_create_worker_state(self, user_id: str) -> _UserWorkerState:
         with self._workers_lock:
@@ -714,7 +727,12 @@ class AutomationGateway:
                 continue
             if event.data in {f"approve:{req_id}", f"reject:{req_id}"}:
                 approved = event.data == f"approve:{req_id}"
-                decision = "approved" if approved else "rejected"
+                note_text = (event.note or "").strip() or None
+                decision = (
+                    "approved_with_note"
+                    if (approved and note_text)
+                    else ("approved" if approved else "rejected")
+                )
                 if event.callback_id:
                     adapter.answer_callback(
                         event.callback_id,
@@ -729,6 +747,8 @@ class AutomationGateway:
                         sig = inspect.signature(adapter.clear_approval_buttons)
                         if "preserved_text" in sig.parameters:
                             status_tag = "✅ 승인됨" if approved else "❌ 거절됨"
+                            if approved and note_text:
+                                status_tag = f"✅ 승인됨\n📝 추가 요구사항: {note_text}"
                             clear_kwargs["preserved_text"] = (
                                 f"{summary_text}\n\n— {status_tag}"
                             )
@@ -746,6 +766,7 @@ class AutomationGateway:
                         "approved": approved,
                         "decision": decision,
                         "request_id": req_id,
+                        "note": note_text,
                     },
                 )
                 return "approval_resolved"
@@ -1216,6 +1237,7 @@ class AutomationGateway:
         ctx: RequestContext,
         prompt: str,
         profile: AgentProfile | None = None,
+        delegated_meta: dict[str, Any] | None = None,
     ) -> None:
         adapter = self.adapters.get(ctx.channel)
         if adapter is None:
@@ -1330,6 +1352,20 @@ class AutomationGateway:
             if result.ok:
                 adapter.edit_message(target, status_msg_id, f"✅ 처리 완료{dur}")
                 adapter.send_long_message(result.response, target_id=target)
+                if isinstance(delegated_meta, dict):
+                    req_ch = str(delegated_meta.get("requester_channel") or "").strip().lower()
+                    req_target = str(delegated_meta.get("requester_target") or "").strip()
+                    req_adapter = self.adapters.get(req_ch)
+                    if req_adapter is not None and req_target and req_target != (target or ""):
+                        notify_txt = (
+                            f"✅ 요청하신 MCP/자동화 수정 작업(`{delegated_meta.get('change_id')}`: "
+                            f"{delegated_meta.get('title')})이 관리자 승인 및 반영 완료되었습니다.\n\n"
+                            f"{result.response}"
+                        )
+                        try:
+                            req_adapter.send_long_message(notify_txt, target_id=req_target)
+                        except ChannelError:
+                            logger.debug("Best-effort requester completion notice failed")
             else:
                 adapter.edit_message(target, status_msg_id, f"⚠️ 처리 중 오류 발생{dur}")
                 err_body = result.error or "알 수 없는 오류가 발생했습니다."
@@ -1367,12 +1403,22 @@ class AutomationGateway:
             try:
                 if item is None:
                     return
-                if len(item) == 3:
+                if len(item) == 4:
+                    ctx, prompt, profile, delegated_meta = item
+                elif len(item) == 3:
                     ctx, prompt, profile = item
+                    delegated_meta = None
                 else:
                     ctx, prompt = item
                     profile = None
-                self._execute_task(state, ctx, prompt, profile=profile)
+                    delegated_meta = None
+                self._execute_task(
+                    state,
+                    ctx,
+                    prompt,
+                    profile=profile,
+                    delegated_meta=delegated_meta,
+                )
             finally:
                 state.task_queue.task_done()
 
@@ -1426,6 +1472,83 @@ class AutomationGateway:
         for adapter in self.adapters.values():
             self._best_effort_send(adapter, "", msg)
 
+    def consume_delegated_requests(self) -> int:
+        """Enqueue approved MCP/code change tasks delegated from team members into master's worker queue."""
+        if not self._delegated_requests_dir.is_dir():
+            return 0
+        master = self.registry.get_master()
+        if master is None:
+            return 0
+        preferred_channel = (
+            master.default_channel
+            if master.default_channel in self.adapters
+            else next(iter(self.adapters.keys()), "slack")
+        )
+        master_target = master.channel_target(preferred_channel)
+        master_ctx = RequestContext.from_profile(
+            master,
+            channel=preferred_channel,
+            reply_target=master_target,
+        )
+
+        enqueued_count = 0
+        for req_path in sorted(self._delegated_requests_dir.glob("*.approved.json")):
+            try:
+                data = json.loads(req_path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            finally:
+                try:
+                    req_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            if not isinstance(data, dict):
+                continue
+
+            req_id = str(data.get("change_id") or "chg").strip()
+            requester_name = str(data.get("requester_name") or data.get("requester_user_id") or "팀원")
+            requester_channel = str(data.get("requester_channel") or "").strip()
+            requester_target = str(data.get("requester_target") or "").strip()
+            title = str(data.get("title") or "MCP 기능 수정 요청").strip()
+            details = str(data.get("details") or "").strip()
+            master_note = str(data.get("master_note") or "").strip()
+
+            prompt_lines = [
+                f"[승인된 팀원 MCP/자동화 코드 수정 작업 — {req_id}]",
+                f"- 요청 팀원: {requester_name}",
+                f"- 요청 제목: {title}",
+                f"- 요청 상세:\n{details}",
+            ]
+            if master_note:
+                prompt_lines.append(
+                    f"- 관리자(master) 추가 요구사항 (반드시 최우선 반영):\n{master_note}"
+                )
+            prompt_lines.append(
+                "\n위 승인된 요구사항과 관리자 추가 지침에 맞춰 my-automation 저장소 코드 및 단위 테스트를 수정·검증하고 변경 결과를 요약해 주세요."
+            )
+            full_prompt = "\n".join(prompt_lines)
+
+            default_prof = self.profile_registry.get_profile("default")
+            state = self._get_or_create_worker_state(master_ctx.user_id)
+            state.task_queue.put(
+                (
+                    master_ctx,
+                    full_prompt,
+                    default_prof,
+                    {
+                        "change_id": req_id,
+                        "requester_name": requester_name,
+                        "requester_channel": requester_channel,
+                        "requester_target": requester_target,
+                        "title": title,
+                    },
+                )
+            )
+            if self._workers_started:
+                self._ensure_user_worker_started(state)
+            enqueued_count += 1
+        return enqueued_count
+
     def _poll_adapter_loop(
         self,
         channel_name: str,
@@ -1434,6 +1557,10 @@ class AutomationGateway:
     ) -> None:
         while not stop_event.is_set():
             self.broker.write_heartbeat(channel=channel_name)
+            try:
+                self.consume_delegated_requests()
+            except Exception:
+                logger.debug("Delegated MCP change queue check failed", exc_info=True)
             try:
                 events = adapter.poll_events(timeout_seconds=self.poll_timeout)
             except ChannelError as exc:

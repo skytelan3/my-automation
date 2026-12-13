@@ -8,6 +8,7 @@ from datetime import date, datetime, timedelta, timezone
 import json
 import logging
 from pathlib import Path
+import re
 from typing import Any, Callable
 from urllib.parse import urlsplit
 import uuid
@@ -156,14 +157,46 @@ def _is_daily_report_doc(item: dict[str, Any]) -> bool:
     return False
 
 
+_ROUTINE_EXACT_DETAILS = frozenset(
+    {
+        "상시",
+        "상시 대응",
+        "상시 업무",
+        "일간 회의",
+        "주간 회의",
+        "일반 회의",
+        "일감 이관",
+        "문의 대응",
+        "협업 대응",
+        "일감 이관 및 문의 대응",
+        "문의 대응 및 일감 이관",
+    }
+)
+_SPECIFIC_PLAN_RE = re.compile(r"#\d+|\d+\s*%")
+
+
 def _is_routine_plan_item(plan: dict[str, Any]) -> bool:
     title_txt = str(plan.get("title") or "").strip()
     detail_txt = str(plan.get("detail") or "").strip()
     compact = f"{title_txt} {detail_txt}".replace(" ", "")
-    if any(tok in compact for tok in ("일간회의", "주간회의", "일반회의")):
+    detail_compact = detail_txt.replace(" ", "")
+    if any(
+        tok in compact
+        for tok in ("일간회의", "주간회의", "일반회의", "상시업무", "상시대응")
+    ):
         return True
-    if detail_txt in {"상시", "상시 대응", "일간 회의", "주간 회의"}:
+    if detail_txt in _ROUTINE_EXACT_DETAILS:
         return True
+    if not _SPECIFIC_PLAN_RE.search(detail_txt):
+        if any(
+            tok in detail_compact
+            for tok in ("일감이관", "문의대응", "협업대응", "단순문의", "배포문의")
+        ):
+            return True
+        if detail_compact in {"협업상시", "상시협업"} or (
+            detail_txt.startswith("협업") and "상시" in detail_compact
+        ):
+            return True
     return False
 
 
@@ -292,6 +325,24 @@ class _DaouOfficeApiClient:
                 )
             except requests.RequestException as exc:
                 raise DaouOfficeWorklogError(f"다우오피스 API 수정 실패 ({path}): {exc}") from exc
+        return self._parse_response(resp, path)
+
+    def delete_json(self, path: str, payload: dict[str, Any] | None = None) -> dict[str, Any]:
+        """Issue an authenticated DELETE request and decode JSON (tolerating 204 empty body)."""
+        url = f"{self.origin}{path}"
+        with self._new_session() as sess:
+            try:
+                kwargs: dict[str, Any] = {
+                    "timeout": 20.0,
+                    "allow_redirects": False,
+                }
+                if payload is not None:
+                    kwargs["json"] = payload
+                resp = sess.delete(url, **kwargs)
+            except requests.RequestException as exc:
+                raise DaouOfficeWorklogError(f"다우오피스 API 삭제 실패 ({path}): {exc}") from exc
+        if resp.status_code == 204 or (200 <= resp.status_code < 300 and not (resp.text or "").strip()):
+            return {"code": "200", "message": "OK"}
         return self._parse_response(resp, path)
 
 
@@ -921,13 +972,21 @@ class DaouOfficeWorklogService:
         raw_item: dict[str, Any],
         idx: int,
         auto_plan_prefix: bool,
-    ) -> tuple[dict[str, Any], dict[str, Any], list[str], list[dict[str, Any]], list[str]]:
+    ) -> tuple[
+        dict[str, Any],
+        dict[str, Any],
+        list[str],
+        list[dict[str, Any]],
+        list[str],
+        list[dict[str, str]],
+    ]:
         if not isinstance(raw_item, dict):
             raise ValueError(f"항목 #{idx + 1}은 객체(dict)여야 합니다.")
 
         warnings: list[str] = []
         missing_fields: list[dict[str, Any]] = []
         auto_inferred: list[str] = []
+        excluded_routine_plans: list[dict[str, str]] = []
         raw_title = str(raw_item.get("title") or "").strip()
         content = str(raw_item.get("content") or "").strip()
         if not raw_title:
@@ -1093,6 +1152,12 @@ class DaouOfficeWorklogService:
             p_detail = str(p_item.get("detail") or "").strip()
             if not p_title or not p_detail:
                 raise ValueError(f"항목 #{idx + 1}의 예정 업무(planned_next_items)는 title과 detail이 필요합니다.")
+            if _is_routine_plan_item({"title": p_title, "detail": p_detail}):
+                excluded_routine_plans.append({"title": p_title, "detail": p_detail})
+                warnings.append(
+                    f"항목 #{idx + 1}({raw_title}): 상시 업무는 예정 업무에 제외합니다. (제외: {p_title} — {p_detail})"
+                )
+                continue
             p_hr_raw = p_item.get("expected_hours")
             p_hr = float(p_hr_raw) if p_hr_raw not in (None, "") else None
             p_goal_code, p_goal_label = resolve_option(
@@ -1280,7 +1345,7 @@ class DaouOfficeWorklogService:
             "remaining": remaining,
             "planned_next_items": planned_summary,
         }
-        return payload, summary, warnings, missing_fields, auto_inferred
+        return payload, summary, warnings, missing_fields, auto_inferred, excluded_routine_plans
 
     @staticmethod
     def _format_planned_items_lines(planned: list[dict[str, Any]] | None) -> list[str]:
@@ -1391,9 +1456,10 @@ class DaouOfficeWorklogService:
         warnings: list[str] = []
         missing_fields: list[dict[str, Any]] = []
         auto_inferred: list[str] = []
+        excluded_routine_plans: list[dict[str, str]] = []
 
         for idx, raw_item in enumerate(items):
-            payload, summary, item_warnings, item_missing, item_inferred = self._build_single_draft_item(
+            payload, summary, item_warnings, item_missing, item_inferred, item_excluded = self._build_single_draft_item(
                 catalog, raw_item, idx, auto_plan_prefix=auto_plan_prefix
             )
             payloads.append(payload)
@@ -1401,6 +1467,7 @@ class DaouOfficeWorklogService:
             warnings.extend(item_warnings)
             missing_fields.extend(item_missing)
             auto_inferred.extend(item_inferred)
+            excluded_routine_plans.extend(item_excluded)
 
         total_hours = round(sum(float(s.get("hours") or 0.0) for s in summaries), 2)
         draft_id = f"wl-{uuid.uuid4().hex[:8]}"
@@ -1421,6 +1488,7 @@ class DaouOfficeWorklogService:
             "needs_clarification": needs_clarification,
             "missing_fields": missing_fields,
             "auto_inferred": auto_inferred,
+            "excluded_routine_plans": excluded_routine_plans,
             "telegram_preview": telegram_preview,
             "summaries": summaries,
             "payloads": payloads,
@@ -1440,6 +1508,7 @@ class DaouOfficeWorklogService:
             "needs_clarification": needs_clarification,
             "missing_fields": missing_fields,
             "auto_inferred": auto_inferred,
+            "excluded_routine_plans": excluded_routine_plans,
             "telegram_preview": telegram_preview,
         }
 
@@ -1450,6 +1519,7 @@ class DaouOfficeWorklogService:
         title: str,
         work_date: str | None,
         changes: list[dict[str, Any]],
+        warnings: list[str] | None = None,
     ) -> str:
         lines = [
             f"✏️ [다우오피스 업무 이력 수정 승인 요청] ({draft_id})",
@@ -1475,6 +1545,11 @@ class DaouOfficeWorklogService:
                 lines.append("")
                 lines.append("  [변경 후]")
                 lines.append(after_val)
+        if warnings:
+            lines.append("")
+            lines.append("⚠️ 확인 사항")
+            for w in warnings:
+                lines.append(f"• {w}")
         lines.append("")
         lines.append("위 내용으로 수정을 진행할까요?")
         return "\n".join(lines)
@@ -1733,6 +1808,7 @@ class DaouOfficeWorklogService:
             emh = updates["estimated_mh"]
             new_values[FIELD_EST_MH] = float(emh) if emh not in (None, "") else None
 
+        excluded_routine_plans: list[dict[str, str]] = []
         if "planned_next_items" in updates:
             plan_titles: list[str] = []
             plan_details: list[str] = []
@@ -1745,6 +1821,12 @@ class DaouOfficeWorklogService:
                 p_detail = str(p_item.get("detail") or "").strip()
                 if not p_title or not p_detail:
                     raise ValueError("예정 업무(planned_next_items)는 title과 detail이 필요합니다.")
+                if _is_routine_plan_item({"title": p_title, "detail": p_detail}):
+                    excluded_routine_plans.append({"title": p_title, "detail": p_detail})
+                    warnings.append(
+                        f"상시 업무는 예정 업무에 제외합니다. (제외: {p_title} — {p_detail})"
+                    )
+                    continue
                 p_hr_raw = p_item.get("expected_hours")
                 p_hr = float(p_hr_raw) if p_hr_raw not in (None, "") else None
                 p_goal_code, _ = resolve_option(
@@ -1798,6 +1880,7 @@ class DaouOfficeWorklogService:
             title=str(after_summary.get("title") or cleaned_doc_id),
             work_date=after_summary.get("date"),
             changes=changes,
+            warnings=warnings,
         )
 
         drafts = self._load_drafts()
@@ -1811,6 +1894,7 @@ class DaouOfficeWorklogService:
             "title": after_summary.get("title"),
             "changes": changes,
             "warnings": warnings,
+            "excluded_routine_plans": excluded_routine_plans,
             "telegram_preview": preview,
             "before": before_summary,
             "after": after_summary,
@@ -1829,6 +1913,129 @@ class DaouOfficeWorklogService:
             "before": before_summary,
             "after": after_summary,
             "warnings": warnings,
+            "excluded_routine_plans": excluded_routine_plans,
+            "telegram_preview": preview,
+        }
+
+    @staticmethod
+    def _format_delete_preview(
+        draft_id: str,
+        items: list[dict[str, Any]],
+        reason: str | None = None,
+    ) -> str:
+        total_hours = round(sum(float(it.get("hours") or 0.0) for it in items), 2)
+        lines = [
+            f"🗑️ [다우오피스 업무 이력 삭제 승인 요청] ({draft_id})",
+            f"대상: 115. DX파트 업무이력 | 총 {len(items)}건 · {total_hours}H",
+        ]
+        if reason and reason.strip():
+            lines.append(f"사유: {reason.strip()}")
+        for idx, item in enumerate(items, start=1):
+            subs = item.get("sub_categories") or []
+            sub_str = " > ".join(s.get("label") or "" for s in subs if isinstance(s, dict) and s.get("label"))
+            cat_str = str(item.get("category") or "-")
+            if sub_str:
+                cat_str = f"{cat_str} > {sub_str}"
+            assignees = ", ".join(item.get("assignees") or []) or "-"
+            lines.extend(
+                [
+                    "",
+                    "━━━━━━━━━━━━━━━━━━━━",
+                    f"{idx}. [{item.get('date') or '-'}] {item.get('title') or item.get('id')}",
+                    f"• 문서 ID: {item.get('id')}",
+                    f"• 업무구분: {cat_str}",
+                    f"• 수행자: {assignees} | 상태: {item.get('status') or '-'} | 시간: {item.get('hours') or 0}H",
+                ]
+            )
+        lines.extend(["", "⚠️ 승인 시 위 문서가 다우오피스에서 영구 삭제됩니다. 진행할까요?"])
+        return "\n".join(lines)
+
+    def draft_delete_worklogs(
+        self,
+        doc_ids: list[str],
+        reason: str | None = None,
+    ) -> dict[str, Any]:
+        """Fetch existing worklog doc(s), enforce assignee RBAC, and create a dry-run deletion draft."""
+        if not isinstance(doc_ids, list) or not doc_ids:
+            raise ValueError("삭제할 문서 ID 목록(doc_ids)이 비어 있습니다.")
+
+        cleaned_ids: list[str] = []
+        seen: set[str] = set()
+        for raw_id in doc_ids:
+            cid = str(raw_id or "").strip()
+            if cid and cid not in seen:
+                seen.add(cid)
+                cleaned_ids.append(cid)
+        if not cleaned_ids:
+            raise ValueError("유효한 삭제 대상 문서 ID(doc_ids)가 없습니다.")
+
+        catalog = self._ensure_catalog()
+        client = self._get_client()
+
+        self_id: str | None = None
+        if self.context is not None and not self.context.is_master:
+            self_member = self._resolve_self_member_for_user(catalog, self.context)
+            self_id = str(self_member.get("id") or "")
+
+        items: list[dict[str, Any]] = []
+        for cid in cleaned_ids:
+            raw = client.get_json(f"/gw/api/works/applets/{self.applet_id}/docs/{cid}")
+            doc_data = raw.get("data")
+            if not isinstance(doc_data, dict):
+                raise DaouOfficeWorklogError(f"문서({cid}) 데이터를 불러오지 못했습니다.")
+
+            orig_values = dict(doc_data.get("values") or {})
+            if not orig_values:
+                orig_values = {k: v for k, v in doc_data.items() if k.startswith("_")}
+
+            if self_id is not None:
+                existing_assignee_ids = {
+                    str(u.get("id") or "")
+                    for u in (orig_values.get(FIELD_ASSIGNEES) or [])
+                    if isinstance(u, dict)
+                }
+                if self_id not in existing_assignee_ids:
+                    raise PermissionDeniedError(
+                        f"일반 사용자는 본인이 수행자인 업무 이력만 삭제할 수 있습니다. (문서 ID: {cid})"
+                    )
+
+            summary = self._decode_doc(
+                catalog,
+                {"id": cid, "values": orig_values},
+                detail_doc={"id": cid, "values": orig_values},
+            )
+            summary["id"] = cid
+            items.append(summary)
+
+        draft_id = f"wl-del-{uuid.uuid4().hex[:8]}"
+        preview = self._format_delete_preview(draft_id=draft_id, items=items, reason=reason)
+        owner_uid = self.context.user_id if self.context is not None else "master"
+        total_hours = round(sum(float(it.get("hours") or 0.0) for it in items), 2)
+
+        drafts = self._load_drafts()
+        drafts[draft_id] = {
+            "draft_id": draft_id,
+            "action": "delete",
+            "doc_ids": cleaned_ids,
+            "reason": reason.strip() if reason and reason.strip() else None,
+            "owner_user_id": owner_uid,
+            "status": "pending",
+            "created_at": datetime.now(tz=timezone.utc).isoformat(),
+            "items": items,
+            "telegram_preview": preview,
+        }
+        self._save_drafts(drafts)
+
+        return {
+            "ok": True,
+            "draft_id": draft_id,
+            "action": "delete",
+            "doc_ids": cleaned_ids,
+            "item_count": len(items),
+            "total_hours": total_hours,
+            "owner_user_id": owner_uid,
+            "status": "pending",
+            "items": items,
             "telegram_preview": preview,
         }
 
@@ -1999,6 +2206,59 @@ class DaouOfficeWorklogService:
             if share_info is not None:
                 resp_out["daily_report_share"] = share_info
             return resp_out
+
+        if draft.get("action") == "delete":
+            target_ids = [str(x).strip() for x in (draft.get("doc_ids") or []) if str(x).strip()]
+            if not target_ids:
+                raise DaouOfficeWorklogError(f"삭제 초안({draft_id})에 대상 문서 ID가 없습니다.")
+            items_by_id = {
+                str(it.get("id") or ""): it
+                for it in (draft.get("items") or [])
+                if isinstance(it, dict)
+            }
+            deleted_docs: list[dict[str, Any]] = []
+            del_errors: list[str] = []
+
+            for doc_id in target_ids:
+                title = str((items_by_id.get(doc_id) or {}).get("title") or doc_id)
+                try:
+                    client.delete_json(f"/gw/api/works/applets/{self.applet_id}/docs/{doc_id}")
+                    deleted_docs.append({"doc_id": doc_id, "title": title})
+                except DaouOfficeSessionExpiredError:
+                    raise
+                except DaouOfficeWorklogError as exc:
+                    del_errors.append(f"{title} ({doc_id}): {exc}")
+
+            draft["deleted_docs"] = deleted_docs
+            draft["errors"] = del_errors
+            draft["updated_at"] = datetime.now(tz=timezone.utc).isoformat()
+            if not del_errors:
+                draft["status"] = "submitted"
+            elif deleted_docs:
+                draft["status"] = "partial_failure"
+            else:
+                draft["status"] = "failed"
+            self._save_drafts(drafts)
+
+            if deleted_docs:
+                try:
+                    done_msg = f"🗑️ 다우오피스 업무 이력 {len(deleted_docs)}건 삭제 완료 ({draft_id})"
+                    if del_errors:
+                        done_msg += f"\n⚠️ 실패 {len(del_errors)}건: " + "; ".join(del_errors)
+                    channel.send_message(done_msg)
+                except ChannelError as exc:
+                    logger.debug("Best-effort delete notification failed: %s", exc)
+
+            return {
+                "ok": len(del_errors) == 0,
+                "approved": True,
+                "decision": "approved",
+                "action": "delete",
+                "draft_id": draft_id,
+                "deleted_count": len(deleted_docs),
+                "deleted_docs": deleted_docs,
+                "errors": del_errors,
+            }
 
         created_docs: list[dict[str, Any]] = []
         errors: list[str] = []

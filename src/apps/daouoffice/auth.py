@@ -642,14 +642,17 @@ class DaouOfficeAuthService:
         context.storage_state(path=str(self.storage_state_path))
 
     def _probe_saved_session(self, headless: bool) -> tuple[bool, str | None]:
-        def _run(_context: Any, page: Any) -> tuple[bool, str | None]:
+        def _run(context: Any, page: Any) -> tuple[bool, str | None]:
             page.goto(self.home_url, wait_until="domcontentloaded", timeout=30000)
             snap = _wait_for_session_probe_state(
                 page,
                 timeout_ms=self._probe_timeout_ms,
                 min_settle_ms=self._probe_min_settle_ms,
             )
-            return self._is_authenticated_snapshot(snap), snap.get("url")
+            authenticated = self._is_authenticated_snapshot(snap)
+            if authenticated and context is not None and hasattr(context, "storage_state"):
+                self._save_storage_state(context)
+            return authenticated, snap.get("url")
 
         return self._browser_runner(headless, self.storage_state_path, _run)
 

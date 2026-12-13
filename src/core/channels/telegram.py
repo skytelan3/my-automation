@@ -119,6 +119,7 @@ class TelegramChannelAdapter:
         reject_label: str = "❌ 거절",
         target_id: str | None = None,
         user_id: str = "master",
+        allow_note: bool = False,
     ) -> ApprovalResult:
         return self.service.request_approval(
             summary=summary,
@@ -127,6 +128,7 @@ class TelegramChannelAdapter:
             reject_label=reject_label,
             chat_id=self._chat_id(target_id),
             user_id=user_id,
+            allow_note=allow_note,
         )
 
     def answer_callback(self, callback_id: str, text: str) -> None:

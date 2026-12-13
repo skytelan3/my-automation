@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
+import json
 import logging
+import os
 import sys
 from pathlib import Path
 from typing import Any
+import uuid
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(PROJECT_ROOT) not in sys.path:
@@ -142,6 +146,7 @@ def telegram_request_approval(
     timeout_seconds: int = 300,
     approve_label: str = "✅ 승인",
     reject_label: str = "❌ 거절",
+    allow_note: bool = False,
 ) -> dict[str, Any]:
     """Send an approval summary with Approve/Reject buttons to the caller's channel and wait for decision."""
     try:
@@ -153,8 +158,92 @@ def telegram_request_approval(
             timeout_seconds=timeout_seconds,
             approve_label=approve_label,
             reject_label=reject_label,
+            allow_note=allow_note,
         )
         return result.to_dict()
+    except (PermissionError, FileNotFoundError, ValueError, ChannelError) as exc:
+        return {"ok": False, "error": str(exc)}
+
+
+@mcp.tool()
+def request_mcp_code_change(
+    title: str,
+    details: str,
+    timeout_seconds: int = 600,
+) -> dict[str, Any]:
+    """Send a team member's MCP/automation code change proposal to master for approval + extra requirements, and queue execution on master's privileged worker."""
+    try:
+        cleaned_title = (title or "").strip()
+        cleaned_details = (details or "").strip()
+        if not cleaned_title or not cleaned_details:
+            raise ValueError("수정 요청 제목(title)과 상세 내용(details)을 모두 입력해 주세요.")
+
+        cfg = load_config()
+        ctx = _current_context(cfg)
+        router = ChannelRouter(cfg)
+        master_channel = router.for_master_approval()
+
+        change_id = f"chg-{uuid.uuid4().hex[:8]}"
+        summary = (
+            f"🛠️ [MCP/자동화 기능 수정 허가 요청] ({change_id})\n"
+            f"• 요청자: {ctx.display_name} (`{ctx.user_id}`, role=`{ctx.role}`, 채널=`{ctx.channel}`)\n"
+            f"• 요청 제목: {cleaned_title}\n\n"
+            f"[요청 상세]\n{cleaned_details}\n\n"
+            "승인 시 관리자(master) 작업 큐에서 코드 수정 및 검증이 수행됩니다.\n"
+            "추가 제약·요구사항이 있으면 [📝 요구사항 추가 후 승인] 버튼을 눌러 입력해 주세요."
+        )
+        approval = master_channel.request_approval(
+            summary=summary,
+            timeout_seconds=timeout_seconds,
+            approve_label="✅ 그대로 승인",
+            reject_label="❌ 거절",
+            allow_note=True,
+        )
+        if approval.timed_out or not approval.approved:
+            return {
+                "ok": False,
+                "approved": False,
+                "change_id": change_id,
+                "decision": approval.decision,
+                "timed_out": approval.timed_out,
+                "error": approval.error,
+            }
+
+        note_text = (approval.note or "").strip() or None
+        queued_for_master = False
+        if not ctx.is_master:
+            req_dir = cfg.app_state_dir("mcp_change_requests")
+            req_dir.mkdir(parents=True, exist_ok=True)
+            payload = {
+                "change_id": change_id,
+                "created_at": datetime.now(tz=timezone.utc).isoformat(),
+                "requester_user_id": ctx.user_id,
+                "requester_name": ctx.display_name,
+                "requester_channel": ctx.channel,
+                "requester_target": ctx.reply_target,
+                "title": cleaned_title,
+                "details": cleaned_details,
+                "master_note": note_text,
+            }
+            tmp_path = req_dir / f".{change_id}.tmp"
+            final_path = req_dir / f"{change_id}.approved.json"
+            tmp_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+            os.replace(tmp_path, final_path)
+            queued_for_master = True
+
+        return {
+            "ok": True,
+            "approved": True,
+            "change_id": change_id,
+            "decision": approval.decision,
+            "master_note": note_text,
+            "queued_for_master_execution": queued_for_master,
+            "message": (
+                "관리자(master)가 코드 수정을 승인하여 관리자 작업 큐에서 수정이 시작되었습니다. 완료되면 알림을 보내드립니다."
+                if queued_for_master
+                else "관리자 본인 승인 완료. 추가 요구사항을 반영해 바로 코드를 수정하세요."
+            ),
+        }
     except (PermissionError, FileNotFoundError, ValueError, ChannelError) as exc:
         return {"ok": False, "error": str(exc)}
 
@@ -305,6 +394,23 @@ def daouoffice_draft_update_worklog(
         return service.draft_update_worklog(
             doc_id=doc_id, updates=updates, auto_plan_prefix=auto_plan_prefix
         )
+    except PermissionDeniedError as exc:
+        return {"ok": False, "error": str(exc), "permission_denied": True}
+    except (PermissionError, FileNotFoundError, ValueError, DaouOfficeWorklogError, RuntimeError) as exc:
+        return {"ok": False, "error": str(exc)}
+
+
+@mcp.tool()
+def daouoffice_draft_delete_worklog(
+    doc_ids: list[str],
+    reason: str | None = None,
+) -> dict[str, Any]:
+    """Fetch existing DaouOffice worklog doc(s) and create an approval-gated deletion draft (own docs only for non-master)."""
+    try:
+        cfg = load_config()
+        ctx = _current_context(cfg)
+        service = DaouOfficeWorklogService(cfg, context=ctx)
+        return service.draft_delete_worklogs(doc_ids=doc_ids, reason=reason)
     except PermissionDeniedError as exc:
         return {"ok": False, "error": str(exc), "permission_denied": True}
     except (PermissionError, FileNotFoundError, ValueError, DaouOfficeWorklogError, RuntimeError) as exc:

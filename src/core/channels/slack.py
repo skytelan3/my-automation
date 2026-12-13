@@ -32,7 +32,11 @@ OTP_MODAL_CALLBACK_ID = "my_automation_otp_submit"
 OTP_INPUT_BLOCK_ID = "otp_block"
 OTP_INPUT_ACTION_ID = "otp_input"
 APPROVE_ACTION_ID = "my_automation_approve"
+APPROVE_NOTE_ACTION_ID = "my_automation_approve_with_note"
 REJECT_ACTION_ID = "my_automation_reject"
+APPROVAL_NOTE_MODAL_CALLBACK_ID = "my_automation_approval_note_submit"
+APPROVAL_NOTE_BLOCK_ID = "approval_note_block"
+APPROVAL_NOTE_ACTION_ID = "approval_note_input"
 
 
 class SlackApiError(ChannelError):
@@ -89,31 +93,87 @@ def build_approval_blocks(
     request_id: str,
     approve_label: str = "✅ 승인",
     reject_label: str = "❌ 거절",
+    allow_note: bool = False,
+    note_label: str = "📝 요구사항 추가 후 승인",
 ) -> list[dict[str, Any]]:
-    """Build Block Kit section(s) + Approve/Reject action buttons (<=3000 chars per block)."""
+    """Build Block Kit section(s) + Approve/(Approve with Note)/Reject action buttons."""
     blocks = build_text_blocks(summary or "승인 요청", max_len=2900)
-    blocks.append(
+    elements: list[dict[str, Any]] = [
         {
-            "type": "actions",
-            "elements": [
-                {
-                    "type": "button",
-                    "text": {"type": "plain_text", "text": approve_label},
-                    "style": "primary",
-                    "action_id": APPROVE_ACTION_ID,
-                    "value": f"approve:{request_id}",
-                },
-                {
-                    "type": "button",
-                    "text": {"type": "plain_text", "text": reject_label},
-                    "style": "danger",
-                    "action_id": REJECT_ACTION_ID,
-                    "value": f"reject:{request_id}",
-                },
-            ],
+            "type": "button",
+            "text": {"type": "plain_text", "text": approve_label},
+            "style": "primary",
+            "action_id": APPROVE_ACTION_ID,
+            "value": f"approve:{request_id}",
+        }
+    ]
+    if allow_note:
+        elements.append(
+            {
+                "type": "button",
+                "text": {"type": "plain_text", "text": note_label},
+                "action_id": APPROVE_NOTE_ACTION_ID,
+                "value": f"approve_note_open:{request_id}",
+            }
+        )
+    elements.append(
+        {
+            "type": "button",
+            "text": {"type": "plain_text", "text": reject_label},
+            "style": "danger",
+            "action_id": REJECT_ACTION_ID,
+            "value": f"reject:{request_id}",
         }
     )
+    blocks.append({"type": "actions", "elements": elements})
     return blocks
+
+
+def build_approval_note_modal_view(
+    request_id: str,
+    channel_id: str,
+    message_ts: str | None,
+) -> dict[str, Any]:
+    """Build a Slack Modal allowing master to attach extra requirements when approving."""
+    return {
+        "type": "modal",
+        "callback_id": APPROVAL_NOTE_MODAL_CALLBACK_ID,
+        "private_metadata": json.dumps(
+            {
+                "request_id": request_id,
+                "channel_id": channel_id,
+                "message_ts": message_ts,
+            },
+            ensure_ascii=False,
+        ),
+        "title": {"type": "plain_text", "text": "승인 및 추가 요구사항"},
+        "submit": {"type": "plain_text", "text": "승인 및 전달"},
+        "close": {"type": "plain_text", "text": "취소"},
+        "blocks": [
+            {
+                "type": "section",
+                "text": {
+                    "type": "mrkdwn",
+                    "text": "요청을 승인하며 반영할 추가 요구사항·제약 조건을 입력해 주세요.",
+                },
+            },
+            {
+                "type": "input",
+                "block_id": APPROVAL_NOTE_BLOCK_ID,
+                "optional": True,
+                "label": {"type": "plain_text", "text": "추가 요구사항 / 수정 지침"},
+                "element": {
+                    "type": "plain_text_input",
+                    "action_id": APPROVAL_NOTE_ACTION_ID,
+                    "multiline": True,
+                    "placeholder": {
+                        "type": "plain_text",
+                        "text": "예: 일반 사용자는 본인 문서만 가능하게 제한하고 단위 테스트도 같이 추가해줘.",
+                    },
+                },
+            },
+        ],
+    }
 
 
 def build_otp_prompt_blocks(prompt: str, waiter_id: str) -> list[dict[str, Any]]:
@@ -551,6 +611,16 @@ class SlackChannelAdapter:
             logger.debug("Slack auth_test failed: %s", exc)
         return self._bot_user_id
 
+    def _lookup_approval_waiter(self, request_id: str) -> bool:
+        with self._standalone_lock:
+            if request_id in self._standalone_approval_pending:
+                return True
+        if self._broker is not None:
+            for waiter in self._broker.list_active_waiters("approval", channel=self.channel_name):
+                meta = waiter.get("metadata") or {}
+                if str(meta.get("request_id") or "") == request_id:
+                    return True
+        return False
     def _lookup_otp_waiter_meta(self, waiter_id: str) -> dict[str, Any] | None:
         with self._standalone_lock:
             if waiter_id in self._standalone_otp_waiters:
@@ -656,6 +726,22 @@ class SlackChannelAdapter:
                     )
                     return None
 
+                if value.startswith("approve_note_open:"):
+                    req_id = value.split(":", 1)[1]
+                    if not self._lookup_approval_waiter(req_id):
+                        self.clear_approval_buttons(channel_id, msg_ts)
+                        self.edit_message(channel_id, msg_ts, "⏱️ 이미 만료되었거나 처리된 승인 요청입니다.")
+                        return None
+                    if not trigger_id:
+                        return None
+                    view = build_approval_note_modal_view(
+                        request_id=req_id,
+                        channel_id=channel_id,
+                        message_ts=msg_ts,
+                    )
+                    self._call_web("views_open", trigger_id=trigger_id, view=view)
+                    return None
+
                 # Approval or other block actions
                 if ":" in value:
                     req_id = value.split(":", 1)[1]
@@ -691,7 +777,57 @@ class SlackChannelAdapter:
 
             if itype == "view_submission":
                 view = payload.get("view") or {}
-                if view.get("callback_id") != OTP_MODAL_CALLBACK_ID:
+                callback_id = view.get("callback_id")
+                if callback_id == APPROVAL_NOTE_MODAL_CALLBACK_ID:
+                    try:
+                        meta = json.loads(str(view.get("private_metadata") or "{}"))
+                    except ValueError:
+                        return None
+                    req_id = str(meta.get("request_id") or "").strip()
+                    channel_id = str(meta.get("channel_id") or "").strip()
+                    msg_ts = str(meta.get("message_ts") or "") or None
+                    if not req_id or not channel_id:
+                        return None
+
+                    values = ((view.get("state") or {}).get("values") or {})
+                    note_raw = str(
+                        (
+                            (values.get(APPROVAL_NOTE_BLOCK_ID) or {}).get(
+                                APPROVAL_NOTE_ACTION_ID
+                            )
+                            or {}
+                        ).get("value")
+                        or ""
+                    ).strip()
+                    note_val = note_raw or None
+
+                    with self._standalone_lock:
+                        if req_id in self._standalone_approval_pending:
+                            self._standalone_approval_results[req_id] = {
+                                "ok": True,
+                                "approved": True,
+                                "decision": "approved_with_note" if note_val else "approved",
+                                "request_id": req_id,
+                                "note": note_val,
+                            }
+                            return None
+
+                    self._event_queue.put(
+                        IncomingCallback(
+                            channel=self.channel_name,
+                            external_user_id=user_id,
+                            chat_id=channel_id,
+                            callback_id="",
+                            data=f"approve:{req_id}",
+                            message_id=msg_ts,
+                            is_private=channel_id.startswith("D"),
+                            note=note_val,
+                            raw=payload,
+                        )
+                    )
+                    return None
+
+                if callback_id != OTP_MODAL_CALLBACK_ID:
                     return None
                 try:
                     meta = json.loads(str(view.get("private_metadata") or "{}"))
@@ -884,6 +1020,7 @@ class SlackChannelAdapter:
         request_id: str,
         approve_label: str,
         reject_label: str,
+        allow_note: bool = False,
     ) -> tuple[SendResult, str]:
         chunks = split_slack_text(summary, max_len=2900) or ["승인 요청"]
         if len(chunks) > 48:
@@ -896,7 +1033,13 @@ class SlackChannelAdapter:
         sent = self.send_message(
             final_text,
             target_id=dm_channel,
-            blocks=build_approval_blocks(final_text, request_id, approve_label, reject_label),
+            blocks=build_approval_blocks(
+                final_text,
+                request_id,
+                approve_label,
+                reject_label,
+                allow_note=allow_note,
+            ),
         )
         return sent, final_text
 
@@ -908,6 +1051,7 @@ class SlackChannelAdapter:
         reject_label: str,
         dm_channel: str,
         user_id: str,
+        allow_note: bool = False,
     ) -> ApprovalResult:
         assert self._broker is not None
         request_id = self._request_id_factory()
@@ -917,6 +1061,7 @@ class SlackChannelAdapter:
             request_id=request_id,
             approve_label=approve_label,
             reject_label=reject_label,
+            allow_note=allow_note,
         )
         waiter_id = self._broker.create_waiter(
             "approval",
@@ -929,6 +1074,7 @@ class SlackChannelAdapter:
                 "message_id": sent.message_id,
                 "channel_id": dm_channel,
                 "summary": final_summary,
+                "allow_note": allow_note,
             },
         )
         deadline = self._clock() + timeout_seconds
@@ -946,6 +1092,7 @@ class SlackChannelAdapter:
                         timed_out=bool(resp.get("timed_out", False)),
                         request_id=request_id,
                         message_id=None,
+                        note=resp.get("note"),
                         error=resp.get("error"),
                     )
                 self._sleep_fn(0.25)
@@ -1061,8 +1208,9 @@ class SlackChannelAdapter:
         reject_label: str = "❌ 거절",
         target_id: str | None = None,
         user_id: str = "master",
+        allow_note: bool = False,
     ) -> ApprovalResult:
-        """Send Block Kit Approve/Reject buttons and wait for user click."""
+        """Send Block Kit Approve/Reject buttons (plus optional note modal) and wait for click."""
         if not summary or not summary.strip():
             raise ValueError("summary must not be empty.")
         if not (1 <= timeout_seconds <= 1800):
@@ -1077,6 +1225,7 @@ class SlackChannelAdapter:
                 reject_label=reject_label,
                 dm_channel=dm_channel,
                 user_id=user_id,
+                allow_note=allow_note,
             )
 
         request_id = self._request_id_factory()
@@ -1092,6 +1241,7 @@ class SlackChannelAdapter:
             request_id=request_id,
             approve_label=approve_label,
             reject_label=reject_label,
+            allow_note=allow_note,
         )
         deadline = self._clock() + timeout_seconds
         try:
@@ -1100,7 +1250,10 @@ class SlackChannelAdapter:
                     resp = self._standalone_approval_results.pop(request_id, None)
                 if resp is not None:
                     approved = bool(resp.get("approved"))
+                    note_val = resp.get("note")
                     status_tag = "✅ 승인됨" if approved else "❌ 거절됨"
+                    if approved and note_val:
+                        status_tag = f"✅ 승인됨 (추가 요구사항: {note_val})"
                     self.clear_approval_buttons(
                         dm_channel,
                         sent.message_id,
@@ -1111,6 +1264,7 @@ class SlackChannelAdapter:
                         approved=approved,
                         decision=str(resp.get("decision") or "rejected"),
                         request_id=request_id,
+                        note=note_val,
                     )
                 self._sleep_fn(0.25)
         finally:

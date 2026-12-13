@@ -72,7 +72,7 @@ class ChannelRouter:
         return BoundChannel(adapter, target_id=target_id, user_id=ctx.user_id)
 
     def for_system_otp(self) -> BoundChannel:
-        """Always route system-level OTPs (e.g., DaouOffice 2FA) strictly to master."""
+        """Always route system-level OTPs and master change-approvals strictly to master."""
         master = self.registry.get_master()
         if master is not None:
             ch = (
@@ -92,3 +92,7 @@ class ChannelRouter:
             target_id=None,
             user_id="master",
         )
+
+    def for_master_approval(self) -> BoundChannel:
+        """Route code/MCP change approval prompts strictly to the master account's channel."""
+        return self.for_system_otp()

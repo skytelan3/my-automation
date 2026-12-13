@@ -22,7 +22,7 @@ from src.core.channels.slack import (
 )
 from src.core.config import AppConfig
 from src.core.gateway import AutomationGateway, BridgeTaskResult
-from src.core.identity import ROLE_MASTER, ROLE_USER, UserProfile, UserRegistry
+from src.core.identity import ROLE_MASTER, ROLE_USER, RequestContext, UserProfile, UserRegistry
 from src.core.vault import GcpVaultService, SlackConfig
 
 SECRET_BOT_TOKEN = "xoxb-secret-bot-token-do-not-leak"
@@ -535,5 +535,209 @@ def test_gateway_with_slack_multiuser_routing_and_modal_otp(tmp_path: Path) -> N
     assert otp_resp["otp_code"] == "123456"
     assert any(
         m == "chat_update" and k.get("ts") == "1700.30" and "모달로 안전하게 입력" in k.get("text", "")
+        for m, k in web.calls
+    )
+
+
+def test_slack_approval_with_extra_requirements_modal_and_delegated_master_queue(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from src import mcp_server
+    from src.core.channels.slack import (
+        APPROVAL_NOTE_ACTION_ID,
+        APPROVAL_NOTE_BLOCK_ID,
+        APPROVAL_NOTE_MODAL_CALLBACK_ID,
+        build_approval_blocks,
+    )
+    from src.core.gateway import AgyCliBackend, NON_MASTER_DENY_PERMISSIONS
+
+    cfg = _make_cfg(tmp_path)
+    reg = UserRegistry(cfg.users_registry_path)
+    reg.upsert_user(
+        UserProfile(
+            user_id="jeon",
+            display_name="전하늘 과장",
+            role=ROLE_MASTER,
+            channels={"slack": "U_MASTER"},
+            default_channel="slack",
+        )
+    )
+    reg.upsert_user(
+        UserProfile(
+            user_id="kim",
+            display_name="김영희 대리",
+            role=ROLE_USER,
+            channels={"slack": "U_USER"},
+            default_channel="slack",
+        )
+    )
+
+    # 1. Verify non-master CLI permissions deny file writes and shell commands, while master is unrestricted
+    cli_backend = AgyCliBackend(tmp_path, agy_executable="agy", cfg=cfg)
+    kim_ctx = RequestContext.from_profile(
+        reg.get_user("kim"), channel="slack", reply_target="D_USER"
+    )
+    master_ctx = RequestContext.from_profile(
+        reg.get_user("jeon"), channel="slack", reply_target="D_MASTER"
+    )
+    kim_cmd = cli_backend.build_command("기능 추가해줘", context=kim_ctx)
+    kim_settings = json.loads(kim_cmd[kim_cmd.index("--settings") + 1])
+    assert kim_settings["permissions"]["deny"] == list(NON_MASTER_DENY_PERMISSIONS)
+
+    master_cmd = cli_backend.build_command("기능 추가해줘", context=master_ctx)
+    master_settings = json.loads(master_cmd[master_cmd.index("--settings") + 1])
+    assert "deny" not in master_settings["permissions"]
+
+    # 2. Verify approval blocks include 3rd button when allow_note=True
+    blocks = build_approval_blocks("코드 수정 요청", "req-chg-1", allow_note=True)
+    action_vals = [el["value"] for el in blocks[-1]["elements"]]
+    assert action_vals == [
+        "approve:req-chg-1",
+        "approve_note_open:req-chg-1",
+        "reject:req-chg-1",
+    ]
+
+    # 3. Verify modal open + modal submission with extra requirements resolves waiter with note
+    web = _FakeWebClient()
+    sock = _FakeSocketClient()
+    broker = InteractionBroker(cfg.app_state_dir("interaction_broker"))
+    broker.write_heartbeat(channel="slack")
+    adapter = SlackChannelAdapter(
+        SlackConfig(SECRET_BOT_TOKEN, SECRET_APP_TOKEN, master_user_id="U_MASTER"),
+        web_client=web,
+        socket_client_factory=lambda *_args: sock,
+        broker_dir=broker.broker_dir,
+    )
+
+    executed_tasks: list[dict[str, Any]] = []
+
+    class _DelegatedBackend:
+        def run_task(
+            self,
+            prompt: str,
+            conversation_id: str | None = None,
+            on_progress: Any = None,
+            cancel_event: Any = None,
+            context: Any = None,
+            profile: Any = None,
+        ) -> BridgeTaskResult:
+            executed_tasks.append({"user_id": context.user_id, "role": context.role, "prompt": prompt})
+            return BridgeTaskResult(
+                ok=True,
+                response="요청 기능 및 관리자 추가 요구사항 반영 완료",
+                conversation_id="conv-master-chg",
+                duration_seconds=0.2,
+            )
+
+    gw = AutomationGateway(
+        cfg=cfg,
+        adapters={"slack": adapter},
+        backend=_DelegatedBackend(),
+        registry=reg,
+        broker=broker,
+        progress_interval_seconds=0.0,
+    )
+
+    monkeypatch.setenv("MY_AUTOMATION_HOME", str(tmp_path))
+    monkeypatch.setenv("MY_AUTOMATION_USER_ID", "kim")
+    monkeypatch.setenv("MY_AUTOMATION_CHANNEL", "slack")
+    monkeypatch.setenv("MY_AUTOMATION_REPLY_TARGET", "D_USER")
+
+    from src.core.channels.router import ChannelRouter
+
+    orig_router_init = ChannelRouter.__init__
+
+    def _patched_router_init(self: Any, cfg_arg: Any = None, registry: Any = None, adapter_factories: Any = None) -> None:
+        orig_router_init(
+            self,
+            cfg=cfg,
+            registry=reg,
+            adapter_factories={"slack": lambda _c: adapter},
+        )
+
+    monkeypatch.setattr(ChannelRouter, "__init__", _patched_router_init)
+
+    sim_done = [False]
+
+    def _simulate_master_modal_submit(_sec: float) -> None:
+        if sim_done[0]:
+            return
+        waiters = broker.list_active_waiters("approval", channel="slack", user_id="jeon")
+        if not waiters:
+            return
+        sim_done[0] = True
+        req_id = waiters[0]["metadata"]["request_id"]
+        msg_ts = waiters[0]["metadata"]["message_id"]
+        # Master clicks [📝 요구사항 추가 후 승인]
+        adapter.handle_socket_request(
+            "interactive",
+            {
+                "type": "block_actions",
+                "trigger_id": "trig-note-1",
+                "user": {"id": "U_MASTER"},
+                "channel": {"id": "D_MASTER"},
+                "message": {"ts": msg_ts},
+                "actions": [{"value": f"approve_note_open:{req_id}"}],
+            },
+        )
+        assert any(m == "views_open" for m, _k in web.calls)
+        # Master submits modal with extra instructions
+        adapter.handle_socket_request(
+            "interactive",
+            {
+                "type": "view_submission",
+                "user": {"id": "U_MASTER"},
+                "view": {
+                    "callback_id": APPROVAL_NOTE_MODAL_CALLBACK_ID,
+                    "private_metadata": json.dumps(
+                        {
+                            "request_id": req_id,
+                            "channel_id": "D_MASTER",
+                            "message_ts": msg_ts,
+                        }
+                    ),
+                    "state": {
+                        "values": {
+                            APPROVAL_NOTE_BLOCK_ID: {
+                                APPROVAL_NOTE_ACTION_ID: {
+                                    "value": "일반 사용자는 본인 문서만 가능하도록 RBAC을 꼭 걸어줘."
+                                }
+                            }
+                        }
+                    },
+                },
+            },
+        )
+        for ev in adapter.poll_events(timeout_seconds=0.1):
+            gw.handle_event(ev)
+
+    adapter._sleep_fn = _simulate_master_modal_submit
+    res = mcp_server.request_mcp_code_change(
+        title="업무 이력 삭제 도구 추가",
+        details="잘못 올린 일감을 삭제할 수 있는 도구를 추가해 주세요.",
+        timeout_seconds=10,
+    )
+    assert res["ok"] is True
+    assert res["approved"] is True
+    assert res["decision"] == "approved_with_note"
+    assert res["master_note"] == "일반 사용자는 본인 문서만 가능하도록 RBAC을 꼭 걸어줘."
+    assert res["queued_for_master_execution"] is True
+
+    # 4. Gateway consumes delegated request onto MASTER's privileged worker and notifies requester 'kim'
+    gw.start_worker()
+    try:
+        assert gw.consume_delegated_requests() == 1
+        gw._get_or_create_worker_state("jeon").task_queue.join()
+    finally:
+        gw.stop_worker(wait=True)
+
+    assert len(executed_tasks) == 1
+    assert executed_tasks[0]["user_id"] == "jeon"
+    assert executed_tasks[0]["role"] == ROLE_MASTER
+    assert "일반 사용자는 본인 문서만 가능하도록 RBAC을 꼭 걸어줘." in executed_tasks[0]["prompt"]
+    assert any(
+        m == "chat_postMessage"
+        and k.get("channel") == "D_USER"
+        and "관리자 승인 및 반영 완료" in k.get("text", "")
         for m, k in web.calls
     )
