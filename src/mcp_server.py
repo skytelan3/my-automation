@@ -226,6 +226,24 @@ def daouoffice_get_team_worklogs(
 
 
 @mcp.tool()
+def daouoffice_get_daily_report_context(
+    reference_date: str | None = None,
+    include_routine_plans: bool = False,
+) -> dict[str, Any]:
+    """Collect team daily progress, planned next-day items, collab counts, and existing daily report doc."""
+    try:
+        cfg = load_config()
+        ctx = _current_context(cfg)
+        service = DaouOfficeWorklogService(cfg, context=ctx)
+        return service.get_daily_report_context(
+            reference_date=reference_date,
+            include_routine_plans=include_routine_plans,
+        )
+    except (PermissionError, FileNotFoundError, ValueError, DaouOfficeWorklogError, RuntimeError) as exc:
+        return {"ok": False, "error": str(exc)}
+
+
+@mcp.tool()
 def daouoffice_draft_worklog(
     items: list[dict[str, Any]],
     auto_plan_prefix: bool = True,

@@ -135,6 +135,32 @@ def _format_ymd(raw: Any) -> str | None:
     return s
 
 
+def _is_daily_report_doc(item: dict[str, Any]) -> bool:
+    title = str(item.get("title") or "")
+    if "일간" not in title or "회의" in title:
+        return False
+    if "보고" in title:
+        return True
+    if item.get("category") == "내부 업무":
+        return any(
+            str(sub.get("label") or "") == "정기 보고서"
+            for sub in (item.get("sub_categories") or [])
+            if isinstance(sub, dict)
+        )
+    return False
+
+
+def _is_routine_plan_item(plan: dict[str, Any]) -> bool:
+    title_txt = str(plan.get("title") or "").strip()
+    detail_txt = str(plan.get("detail") or "").strip()
+    compact = f"{title_txt} {detail_txt}".replace(" ", "")
+    if any(tok in compact for tok in ("일간회의", "주간회의", "일반회의")):
+        return True
+    if detail_txt in {"상시", "상시 대응", "일간 회의", "주간 회의"}:
+        return True
+    return False
+
+
 class _DaouOfficeApiClient:
     """Cookie-backed HTTP client reusing Playwright's saved storage_state.json."""
 
@@ -668,6 +694,146 @@ class DaouOfficeWorklogService:
             "missing_members": missing_members,
             "by_category": category_totals,
             "by_member": list(member_buckets.values()),
+        }
+
+    def get_daily_report_context(
+        self,
+        reference_date: str | None = None,
+        include_routine_plans: bool = False,
+    ) -> dict[str, Any]:
+        """Aggregate team daily progress, next-day plans, collab counts, and existing daily report docs."""
+        start_ymd, end_ymd = resolve_date_range(
+            period="today",
+            reference_date=reference_date,
+        )
+        team_res = self.get_team_worklogs(
+            period="custom",
+            start_date=start_ymd,
+            end_date=end_ymd,
+            include_details=True,
+            max_detail_docs=150,
+        )
+
+        existing_reports_by_id: dict[str, dict[str, Any]] = {}
+        existing_reports_extra: list[dict[str, Any]] = []
+        member_entries: list[dict[str, Any]] = []
+        team_collab_by_type: dict[str, int] = {}
+        team_collab_by_member: dict[str, dict[str, int]] = {}
+        seen_worklog_ids: set[str] = set()
+        anon_worklog_count = 0
+
+        for bucket in team_res.get("by_member") or []:
+            full_name = str(bucket.get("full_name") or "").strip()
+            worklogs: list[dict[str, Any]] = []
+            for it in bucket.get("items") or []:
+                if _is_daily_report_doc(it):
+                    did = str(it.get("id") or "").strip()
+                    if did:
+                        existing_reports_by_id.setdefault(did, it)
+                    else:
+                        existing_reports_extra.append(it)
+                else:
+                    worklogs.append(it)
+                    did = str(it.get("id") or "").strip()
+                    if did:
+                        seen_worklog_ids.add(did)
+                    else:
+                        anon_worklog_count += 1
+
+            total_hours = round(sum(float(it.get("hours") or 0.0) for it in worklogs), 2)
+            raw_plans: list[dict[str, Any]] = []
+            filtered_plans: list[dict[str, Any]] = []
+            routine_excluded = 0
+            in_progress_fallbacks: list[dict[str, Any]] = []
+            member_collab: dict[str, int] = {}
+
+            for it in worklogs:
+                for plan in it.get("planned_next_items") or []:
+                    if not isinstance(plan, dict):
+                        continue
+                    is_routine = _is_routine_plan_item(plan)
+                    annotated = {
+                        **plan,
+                        "source_doc_id": it.get("id"),
+                        "source_title": it.get("title"),
+                        "is_routine": is_routine,
+                    }
+                    raw_plans.append(annotated)
+                    if include_routine_plans or not is_routine:
+                        filtered_plans.append(annotated)
+                    else:
+                        routine_excluded += 1
+
+                if it.get("status") == "진행중" or it.get("remaining"):
+                    in_progress_fallbacks.append(
+                        {
+                            "id": it.get("id"),
+                            "title": it.get("title"),
+                            "category": it.get("category"),
+                            "sub_categories": it.get("sub_categories") or [],
+                            "status": it.get("status"),
+                            "progress": it.get("progress"),
+                            "remaining": it.get("remaining"),
+                        }
+                    )
+
+                if it.get("category") == "유관 부서 협업 검증":
+                    labels = [
+                        str(sub.get("label") or "").strip()
+                        for sub in (it.get("sub_categories") or [])
+                        if isinstance(sub, dict) and str(sub.get("label") or "").strip()
+                    ]
+                    collab_key = " / ".join(labels) if labels else "유관 부서 협업 검증"
+                    member_collab[collab_key] = member_collab.get(collab_key, 0) + 1
+                    team_collab_by_type[collab_key] = (
+                        team_collab_by_type.get(collab_key, 0) + 1
+                    )
+
+            if member_collab:
+                team_collab_by_member[full_name] = member_collab
+
+            member_entries.append(
+                {
+                    "id": bucket.get("id"),
+                    "name": bucket.get("name"),
+                    "full_name": full_name,
+                    "doc_count": len(worklogs),
+                    "total_hours": total_hours,
+                    "has_explicit_plan": bool(raw_plans),
+                    "routine_plans_excluded_count": routine_excluded,
+                    "planned_next_items": filtered_plans,
+                    "in_progress_fallback_candidates": in_progress_fallbacks,
+                    "collab_summary": member_collab,
+                    "worklogs": worklogs,
+                }
+            )
+
+        existing_daily_reports = list(existing_reports_by_id.values()) + existing_reports_extra
+        missing_members = [
+            b["full_name"] for b in member_entries if b["doc_count"] == 0
+        ]
+        members_missing_plan = [
+            b["full_name"]
+            for b in member_entries
+            if b["doc_count"] > 0 and not b["has_explicit_plan"]
+        ]
+
+        return {
+            "ok": True,
+            "date": _format_ymd(start_ymd),
+            "applet_id": self.applet_id,
+            "applet_name": team_res.get("applet_name"),
+            "mode_suggestion": "update" if existing_daily_reports else "create",
+            "existing_daily_reports": existing_daily_reports,
+            "total_worklog_docs": len(seen_worklog_ids) + anon_worklog_count,
+            "missing_members": missing_members,
+            "members_missing_plan": members_missing_plan,
+            "team_collab_summary": {
+                "total": sum(team_collab_by_type.values()),
+                "by_type": team_collab_by_type,
+                "by_member": team_collab_by_member,
+            },
+            "by_member": member_entries,
         }
 
     def _load_drafts(self) -> dict[str, Any]:

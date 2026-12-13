@@ -259,62 +259,10 @@ def cmd_daouoffice_submit(draft_id: str, timeout: int = 300) -> int:
     return 0 if res.get("ok") else 1
 
 
-def cmd_daouoffice_draft_update(
-    doc_id: str,
-    json_str: str | None = None,
-    json_file: str | None = None,
-) -> int:
-    """Validate and preview an update draft for an existing worklog doc without submitting."""
-    try:
-        if json_file:
-            raw = Path(json_file).read_text(encoding="utf-8")
-        elif json_str:
-            raw = json_str
-        else:
-            raise ValueError("--json 또는 --json-file 중 하나를 지정해야 합니다.")
-        parsed = json.loads(raw)
-        if not isinstance(parsed, dict):
-            raise ValueError("수정할 필드는 JSON 객체({}) 형태여야 합니다.")
-        res = DaouOfficeWorklogService(load_config()).draft_update_worklog(
-            doc_id=doc_id, updates=parsed
-        )
-    except (FileNotFoundError, ValueError, DaouOfficeWorklogError, RuntimeError) as exc:
-        print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False, indent=2))
-        return 1
-    print(json.dumps(res, ensure_ascii=False, indent=2))
-    return 0 if res.get("ok") else 1
-
-
 def cmd_daouoffice_sync_catalog(pages: int = 3) -> int:
     """Sync DaouOffice DX-part categories and contacts to local cache."""
     try:
         res = DaouOfficeWorklogService(load_config()).sync_catalog(collab_scan_pages=pages)
-    except (FileNotFoundError, ValueError, DaouOfficeWorklogError, RuntimeError) as exc:
-        print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False, indent=2))
-        return 1
-    print(json.dumps(res, ensure_ascii=False, indent=2))
-    return 0 if res.get("ok") else 1
-
-
-def cmd_daouoffice_draft_update(
-    doc_id: str,
-    json_str: str | None = None,
-    json_file: str | None = None,
-) -> int:
-    """Validate and preview an update draft for an existing worklog doc without submitting."""
-    try:
-        if json_file:
-            raw = Path(json_file).read_text(encoding="utf-8")
-        elif json_str:
-            raw = json_str
-        else:
-            raise ValueError("--json 또는 --json-file 중 하나를 지정해야 합니다.")
-        parsed = json.loads(raw)
-        if not isinstance(parsed, dict):
-            raise ValueError("수정할 필드는 JSON 객체({}) 형태여야 합니다.")
-        res = DaouOfficeWorklogService(load_config()).draft_update_worklog(
-            doc_id=doc_id, updates=parsed
-        )
     except (FileNotFoundError, ValueError, DaouOfficeWorklogError, RuntimeError) as exc:
         print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False, indent=2))
         return 1
@@ -327,32 +275,6 @@ def cmd_daouoffice_catalog(section: str = "summary", query: str | None = None) -
     try:
         res = DaouOfficeWorklogService(load_config()).get_catalog_info(
             section=section, query=query
-        )
-    except (FileNotFoundError, ValueError, DaouOfficeWorklogError, RuntimeError) as exc:
-        print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False, indent=2))
-        return 1
-    print(json.dumps(res, ensure_ascii=False, indent=2))
-    return 0 if res.get("ok") else 1
-
-
-def cmd_daouoffice_draft_update(
-    doc_id: str,
-    json_str: str | None = None,
-    json_file: str | None = None,
-) -> int:
-    """Validate and preview an update draft for an existing worklog doc without submitting."""
-    try:
-        if json_file:
-            raw = Path(json_file).read_text(encoding="utf-8")
-        elif json_str:
-            raw = json_str
-        else:
-            raise ValueError("--json 또는 --json-file 중 하나를 지정해야 합니다.")
-        parsed = json.loads(raw)
-        if not isinstance(parsed, dict):
-            raise ValueError("수정할 필드는 JSON 객체({}) 형태여야 합니다.")
-        res = DaouOfficeWorklogService(load_config()).draft_update_worklog(
-            doc_id=doc_id, updates=parsed
         )
     except (FileNotFoundError, ValueError, DaouOfficeWorklogError, RuntimeError) as exc:
         print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False, indent=2))
@@ -386,24 +308,15 @@ def cmd_daouoffice_worklogs(
     return 0 if res.get("ok") else 1
 
 
-def cmd_daouoffice_draft_update(
-    doc_id: str,
-    json_str: str | None = None,
-    json_file: str | None = None,
+def cmd_daouoffice_daily_context(
+    reference_date: str | None = None,
+    include_routine_plans: bool = False,
 ) -> int:
-    """Validate and preview an update draft for an existing worklog doc without submitting."""
+    """Print aggregated daily report context (progress, next-day plans, existing report)."""
     try:
-        if json_file:
-            raw = Path(json_file).read_text(encoding="utf-8")
-        elif json_str:
-            raw = json_str
-        else:
-            raise ValueError("--json 또는 --json-file 중 하나를 지정해야 합니다.")
-        parsed = json.loads(raw)
-        if not isinstance(parsed, dict):
-            raise ValueError("수정할 필드는 JSON 객체({}) 형태여야 합니다.")
-        res = DaouOfficeWorklogService(load_config()).draft_update_worklog(
-            doc_id=doc_id, updates=parsed
+        res = DaouOfficeWorklogService(load_config()).get_daily_report_context(
+            reference_date=reference_date,
+            include_routine_plans=include_routine_plans,
         )
     except (FileNotFoundError, ValueError, DaouOfficeWorklogError, RuntimeError) as exc:
         print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False, indent=2))
@@ -971,6 +884,17 @@ def build_parser() -> argparse.ArgumentParser:
     detail_grp.add_argument("--details", action="store_true", help="본문(업무내용)까지 상세 조회")
     detail_grp.add_argument("--no-details", action="store_true", help="목록 요약만 조회")
 
+    p_daou_ctx = sub.add_parser(
+        "daouoffice-daily-context",
+        help="일간 보고 생성/업데이트용 팀원 실적·명일 계획·기존 보고 컨텍스트 조회",
+    )
+    p_daou_ctx.add_argument("--date", default=None, help="기준 날짜 (YYYY-MM-DD)")
+    p_daou_ctx.add_argument(
+        "--include-routine-plans",
+        action="store_true",
+        help="일간 회의·상시 등 정례 계획 항목도 함께 포함",
+    )
+
     p_daou_draft = sub.add_parser(
         "daouoffice-draft",
         help="업무 이력 초안 생성 및 검증 (Dry-run, 실제 등록 안 함)",
@@ -1153,6 +1077,11 @@ def main(argv: list[str] | None = None) -> int:
             end_date=args.end,
             member_names=args.members,
             include_details=include_details,
+        )
+    if args.command == "daouoffice-daily-context":
+        return cmd_daouoffice_daily_context(
+            reference_date=args.date,
+            include_routine_plans=args.include_routine_plans,
         )
     if args.command == "daouoffice-draft":
         return cmd_daouoffice_draft(json_str=args.json_str, json_file=args.json_file)

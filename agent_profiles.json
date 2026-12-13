@@ -31,7 +31,7 @@
         "profiles/worklog_guidelines.md",
         "local:state/daouoffice/worklog_playbook.md"
       ],
-      "extra_instructions": "업무 이력 등록·수정·조회 전용 고속 모드입니다. 위 지침을 엄격히 준수하고 daouoffice_get_catalog → daouoffice_draft_worklog(또는 daouoffice_draft_update_worklog) → daouoffice_submit_worklog 절차를 즉시 수행하세요."
+      "extra_instructions": "업무 이력 등록·수정·조회 전용 고속 모드입니다. 위 지침을 엄격히 준수하여 부분 진행 건은 진행중+progress(%)로, 지연 사유는 1줄로, 명일 계획은 planned_next_items(목표 % 포함)에 담아 daouoffice_get_catalog → daouoffice_draft_worklog(또는 daouoffice_draft_update_worklog) → daouoffice_submit_worklog 절차를 즉시 수행하세요."
     },
     "report": {
       "display_name": "보고서·분석 (고품질)",
@@ -52,6 +52,10 @@
       "auto_match_keywords": [
         "일간 보고",
         "일간보고",
+        "일간 업무 보고",
+        "일간보고 업데이트",
+        "일간 보고 업데이트",
+        "명일 계획",
         "주간 업무",
         "주간업무",
         "월간 업무",
@@ -62,9 +66,10 @@
       ],
       "instructions_files": [
         "profiles/worklog_guidelines.md",
+        "profiles/daily_report_guidelines.md",
         "local:state/daouoffice/worklog_playbook.md"
       ],
-      "extra_instructions": "보고서·분석 모드입니다. 팀원별 업무 시간, 카테고리 분포, 미작성자 및 핵심 이슈를 구조화해 정리하세요."
+      "extra_instructions": "보고서·분석 모드입니다. 일간 [계획] 보고서 생성 또는 업데이트 시 먼저 daouoffice_get_daily_report_context를 호출하고 profiles/daily_report_guidelines.md 지침을 따르세요. 기존 일간 보고 문서가 있으면 팀장 수동 문구·이슈를 보존하며 변경·추가분만 반영해 daouoffice_draft_update_worklog → daouoffice_submit_worklog로 진행하세요."
     },
     "default": {
       "display_name": "기본 에이전트",

@@ -26,8 +26,9 @@
    - 유관 부서 협업 업무(`유관 부서 협업 검증`)에서 요청 담당자가 언급되면 `daouoffice_get_catalog(section="contacts", query=...)`로 담당자를 조회해 `requester_names`에 전달하세요.
    - 여러 건이 한 번에 입력되면 한 번의 `daouoffice_draft_worklog` 호출에 묶어 초안을 생성하세요.
    - 기존 일감 수정 요청 시 `daouoffice_get_team_worklogs`로 `doc_id`를 조회한 뒤 `daouoffice_draft_update_worklog(doc_id, updates)`로 수정 초안을 생성하세요.
-3. **`[계획]` 일간 보고 작성 규칙**:
-   - 일간 보고는 `daouoffice_get_team_worklogs(period="today")`로 팀원 전체 오늘 업무를 취합한 뒤, 본문(`content`)에 `[진행 업무]`와 `[예정 업무]`를 정리합니다.
+3. **`[계획]` 일간 보고 작성 · 사후 업데이트 규칙**:
+   - 일간 보고 작성 또는 업데이트 요청 시 먼저 `daouoffice_get_daily_report_context`를 호출해 당일 팀원 진행 업무, 명일 계획(`planned_next_items`), 미등록자, 기존 일간 보고 문서(`existing_daily_reports`)를 한 번에 조회하고 `profiles/daily_report_guidelines.md`를 따릅니다.
+   - 기존 일간 보고 문서가 있으면 팀장 수동 문구·이슈 섹션을 보존하고 추가·변경된 팀원 실적/계획만 반영해 `daouoffice_draft_update_worklog`로 수정 초안을 생성합니다.
    - 제목에는 `[계획]` 접두어를 붙입니다(`is_plan=True` 또는 `planned_next_items` 전달 시 자동 부여).
    - 하단 `명일 업무 진행 계획` 표(`planned_next_items`)에는 **작성자 본인 담당 예정 업무만** 기입합니다.
 4. **승인 없는 직접 저장 금지**:

@@ -751,3 +751,171 @@ def test_draft_and_submit_update_worklog_with_category_change_and_rbac(
     rej_res = kim_svc.submit_worklog_draft(kim_upd["draft_id"])
     assert rej_res["decision"] == "rejected"
     assert len(api.puts) == 1
+
+
+class _DailyContextApiClient:
+    def __init__(self, docs: list[dict[str, Any]]) -> None:
+        self._docs = docs
+        self._by_id = {str(d["id"]): d for d in docs}
+
+    def get_json(self, path: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
+        if path.endswith("/docs"):
+            return {"data": self._docs, "page": {"lastPage": True}}
+        doc_id = path.rsplit("/", 1)[-1]
+        if doc_id in self._by_id:
+            return {"data": self._by_id[doc_id]}
+        raise AssertionError(f"Unexpected path: {path}")
+
+
+def test_get_daily_report_context_create_and_fallbacks(tmp_path: Path) -> None:
+    from src.apps.daouoffice.catalog import FIELD_REMAINING
+
+    docs = [
+        {
+            "id": "d-hong-1",
+            "values": {
+                FIELD_TITLE: "[계획] 베타 통합 검증(OS) - 규격 산정",
+                FIELD_WORK_DATE: "20261210",
+                FIELD_ASSIGNEES: [{"id": "1001", "fullName": "홍길동 과장"}],
+                FIELD_CATEGORY: 0,
+                "_t6fdejqc0": 3,
+                FIELD_STATUS: 3,
+                FIELD_PROGRESS: 70.0,
+                FIELD_HOURS: 4.0,
+                FIELD_CONTENT: "규격 산정 진행\n지연 사유: 스크립트 수정 병행",
+                FIELD_REMAINING: "모듈B 마무리 예정",
+                FIELD_PLAN_TITLES: ["내부 업무 - 일반 회의", "통합 검증 업무 - 베타 통합 검증(OS)"],
+                FIELD_PLAN_DETAILS: ["DX파트 일간 회의", "모듈B 100%"],
+                FIELD_PLAN_HOURS: [0.5, 3.0],
+                FIELD_PLAN_STATUS: [1, 1],
+            },
+        },
+        {
+            "id": "d-hong-2",
+            "values": {
+                FIELD_TITLE: "부서간 교차 검증 - 기술지원본부 1건",
+                FIELD_WORK_DATE: "20261210",
+                FIELD_ASSIGNEES: [{"id": "1001", "fullName": "홍길동 과장"}],
+                FIELD_CATEGORY: 1,
+                "_je5xz6khy": 1,
+                "_ujjx41uab": 1,
+                FIELD_STATUS: 1,
+                FIELD_HOURS: 0.5,
+                FIELD_CONTENT: "#12345 조치 완료",
+            },
+        },
+        {
+            "id": "d-kim-1",
+            "values": {
+                FIELD_TITLE: "베타 통합 검증(OS) - 모듈A 검증",
+                FIELD_WORK_DATE: "20261210",
+                FIELD_ASSIGNEES: [{"id": "1002", "fullName": "김영희 대리"}],
+                FIELD_CATEGORY: 0,
+                "_t6fdejqc0": 3,
+                FIELD_STATUS: 3,
+                FIELD_PROGRESS: 50.0,
+                FIELD_HOURS: 6.0,
+                FIELD_CONTENT: "모듈A 검증 50%",
+                FIELD_REMAINING: "모듈A 100% 완료 필요",
+            },
+        },
+    ]
+    svc = _seed_service_with_catalog(tmp_path, api_client=_DailyContextApiClient(docs))
+
+    ctx = svc.get_daily_report_context(reference_date="2026-12-10")
+    assert ctx["ok"] is True
+    assert ctx["date"] == "2026-12-10"
+    assert ctx["mode_suggestion"] == "create"
+    assert ctx["existing_daily_reports"] == []
+    assert ctx["total_worklog_docs"] == 3
+    assert ctx["members_missing_plan"] == ["김영희 대리"]
+    assert ctx["team_collab_summary"]["total"] == 1
+    assert ctx["team_collab_summary"]["by_type"] == {"기술 / 일감 이관": 1}
+
+    by_name = {m["full_name"]: m for m in ctx["by_member"]}
+    hong = by_name["홍길동 과장"]
+    assert hong["doc_count"] == 2
+    assert hong["has_explicit_plan"] is True
+    assert hong["routine_plans_excluded_count"] == 1
+    assert len(hong["planned_next_items"]) == 1
+    assert hong["planned_next_items"][0]["detail"] == "모듈B 100%"
+    assert hong["collab_summary"] == {"기술 / 일감 이관": 1}
+
+    kim = by_name["김영희 대리"]
+    assert kim["doc_count"] == 1
+    assert kim["has_explicit_plan"] is False
+    assert len(kim["in_progress_fallback_candidates"]) == 1
+    assert kim["in_progress_fallback_candidates"][0]["remaining"] == "모듈A 100% 완료 필요"
+
+    ctx_with_routine = svc.get_daily_report_context(
+        reference_date="2026-12-10", include_routine_plans=True
+    )
+    hong_all = {m["full_name"]: m for m in ctx_with_routine["by_member"]}["홍길동 과장"]
+    assert len(hong_all["planned_next_items"]) == 2
+
+
+def test_get_daily_report_context_detects_existing_report_for_update(tmp_path: Path) -> None:
+    docs = [
+        {
+            "id": "rep-1",
+            "values": {
+                FIELD_TITLE: "[계획] 일간 업무 보고",
+                FIELD_WORK_DATE: "20261210",
+                FIELD_ASSIGNEES: [{"id": "1001", "fullName": "홍길동 과장"}],
+                FIELD_CATEGORY: 5,
+                "_pw15689j9": 2,
+                FIELD_STATUS: 1,
+                FIELD_HOURS: 0.5,
+                FIELD_CONTENT: "[진행 업무]\n1. 통합 검증\n- 모듈A 50%",
+                FIELD_PLAN_TITLES: ["내부 업무"],
+                FIELD_PLAN_DETAILS: ["보고서 보완"],
+                FIELD_PLAN_STATUS: [1],
+            },
+        },
+        {
+            "id": "wl-1",
+            "values": {
+                FIELD_TITLE: "DX 파트 일간 회의",
+                FIELD_WORK_DATE: "20261210",
+                FIELD_ASSIGNEES: [{"id": "1001", "fullName": "홍길동 과장"}],
+                FIELD_CATEGORY: 5,
+                "_pw15689j9": 1,
+                FIELD_STATUS: 1,
+                FIELD_HOURS: 0.5,
+                FIELD_CONTENT: "DX 파트 일간 회의",
+            },
+        },
+    ]
+    svc = _seed_service_with_catalog(tmp_path, api_client=_DailyContextApiClient(docs))
+
+    ctx = svc.get_daily_report_context(reference_date="2026-12-10")
+    assert ctx["ok"] is True
+    assert ctx["mode_suggestion"] == "update"
+    assert len(ctx["existing_daily_reports"]) == 1
+    assert ctx["existing_daily_reports"][0]["id"] == "rep-1"
+    # Daily meeting stays in worklogs, while existing daily report is separated
+    assert ctx["total_worklog_docs"] == 1
+    hong = {m["full_name"]: m for m in ctx["by_member"]}["홍길동 과장"]
+    assert [w["id"] for w in hong["worklogs"]] == ["wl-1"]
+
+
+def test_report_profile_loads_daily_report_guidelines(tmp_path: Path) -> None:
+    from src.core.profiles import AgentProfileRegistry
+
+    project_root = Path(__file__).resolve().parents[1]
+    cfg = AppConfig(
+        project_dir=project_root,
+        runtime_dir=tmp_path,
+        state_dir=tmp_path / "state",
+        gcp_project_id="test-project",
+        gcp_credentials_path=tmp_path / "missing-sa.json",
+        telegram_secret_name="telegram-bot-config",
+        daouoffice_secret_name="daouoffice-credentials",
+        daouoffice_login_url="https://watchtek.daouoffice.com/login",
+    )
+    reg = AgentProfileRegistry.from_config(cfg)
+    report = reg.get_profile("report")
+    assert report is not None
+    assert "profiles/daily_report_guidelines.md" in report.instructions_files
+    prompt = report.load_instructions(cfg=cfg)
+    assert "daouoffice_get_daily_report_context" in prompt
