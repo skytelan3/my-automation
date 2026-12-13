@@ -19,7 +19,12 @@ from src.apps.daouoffice import (
 )
 from src.apps.daouoffice.catalog import CATALOG_FILENAME, load_catalog
 from src.core.broker import InteractionBroker
-from src.core.channels import ChannelError, TelegramChannelAdapter
+from src.core.channels import (
+    ChannelError,
+    SlackChannelAdapter,
+    TelegramChannelAdapter,
+)
+from src.core.channels.slack import SlackApiError, discover_slack_users
 from src.core.config import load_config
 from src.core.gateway import AgyCliBackend, AutomationGateway
 from src.core.identity import (
@@ -279,7 +284,9 @@ def cmd_daouoffice_worklogs(
 def cmd_user_init(
     display_name: str | None = None,
     telegram_id: str | None = None,
+    slack_id: str | None = None,
     daouoffice_name: str | None = None,
+    default_channel: str | None = None,
 ) -> int:
     """Initialize users.json with a default master account from Vault & catalog."""
     cfg = load_config()
@@ -291,6 +298,14 @@ def cmd_user_init(
             resolved_tg_id = str(tg_cfg.allowed_chat_id)
         except Exception:
             resolved_tg_id = None
+
+    resolved_slack_id = slack_id
+    if not resolved_slack_id:
+        try:
+            slack_cfg = GcpVaultService(cfg).get_slack_config()
+            resolved_slack_id = slack_cfg.master_user_id
+        except Exception:
+            resolved_slack_id = None
 
     resolved_member_id: str | None = None
     resolved_daou_name: str | None = daouoffice_name
@@ -311,11 +326,26 @@ def cmd_user_init(
         except ValueError:
             pass
 
-    profile = build_default_master_profile(
-        telegram_chat_id=resolved_tg_id,
+    channels: dict[str, str] = {}
+    if resolved_tg_id:
+        channels["telegram"] = str(resolved_tg_id).strip()
+    if resolved_slack_id:
+        channels["slack"] = str(resolved_slack_id).strip()
+
+    chosen_default = (
+        default_channel.strip().lower()
+        if default_channel and default_channel.strip()
+        else ("slack" if resolved_slack_id and not resolved_tg_id else "telegram")
+    )
+    profile = UserProfile(
+        user_id="master",
         display_name=resolved_display_name or "Master",
+        role=ROLE_MASTER,
+        channels=channels,
         daouoffice_member_id=resolved_member_id,
         daouoffice_name=resolved_daou_name,
+        default_channel=chosen_default,
+        enabled=True,
     )
     try:
         saved = reg.upsert_user(profile)
@@ -474,6 +504,71 @@ def cmd_user_remove(user_id: str) -> int:
     return 0 if removed else 1
 
 
+def cmd_slack_find_users(query: str | None = None) -> int:
+    """List workspace members from slack-bot-config for users.json setup."""
+    try:
+        cfg = load_config()
+        slack_cfg = GcpVaultService(cfg).get_slack_config()
+        info = discover_slack_users(slack_cfg.bot_token, query=query)
+    except (FileNotFoundError, ValueError, SlackApiError) as exc:
+        print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False, indent=2))
+        return 1
+    print(json.dumps({"ok": True, **info}, ensure_ascii=False, indent=2))
+    return 0
+
+
+def cmd_slack_send(text: str, target_id: str | None = None) -> int:
+    """Send a test Slack DM/channel message using slack-bot-config."""
+    try:
+        adapter = SlackChannelAdapter.from_vault(load_config())
+        result = adapter.send_message(text, target_id=target_id)
+    except (FileNotFoundError, ValueError, ChannelError) as exc:
+        print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False, indent=2))
+        return 1
+    print(json.dumps(result.to_dict(), ensure_ascii=False, indent=2))
+    return 0
+
+
+def cmd_slack_approval(
+    summary: str, target_id: str | None = None, timeout: int = 300
+) -> int:
+    """Send a Slack Block Kit Approve/Reject prompt and wait for decision."""
+    try:
+        adapter = SlackChannelAdapter.from_vault(load_config())
+        result = adapter.request_approval(
+            summary=summary,
+            timeout_seconds=timeout,
+            target_id=target_id,
+        )
+    except (FileNotFoundError, ValueError, ChannelError) as exc:
+        print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False, indent=2))
+        return 1
+    print(json.dumps(result.to_dict(), ensure_ascii=False, indent=2))
+    return 0 if result.ok else 1
+
+
+def cmd_slack_ask_otp(
+    prompt: str,
+    target_id: str | None = None,
+    timeout: int = 120,
+    digits: int | None = 6,
+) -> int:
+    """Request an OTP code via Slack zero-trace modal and print masked confirmation metadata."""
+    try:
+        adapter = SlackChannelAdapter.from_vault(load_config())
+        result = adapter.ask_otp(
+            prompt=prompt,
+            timeout_seconds=timeout,
+            digits=digits,
+            target_id=target_id,
+        )
+    except (FileNotFoundError, ValueError, ChannelError) as exc:
+        print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False, indent=2))
+        return 1
+    print(json.dumps(result.to_safe_dict(), ensure_ascii=False, indent=2))
+    return 0 if result.ok else 1
+
+
 def cmd_gateway(
     channels: list[str] | None = None,
     mode: str = "auto",
@@ -487,21 +582,28 @@ def cmd_gateway(
         format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
     )
     cfg = load_config()
-    selected = [c.strip().lower() for c in (channels or ["telegram"]) if c.strip()]
+    selected = list(
+        dict.fromkeys(c.strip().lower() for c in (channels or ["telegram"]) if c.strip())
+    )
     adapters: dict[str, Any] = {}
-    fallback_master_tg: int | None = None
+    fallback_channels: dict[str, str] = {}
 
     for ch in selected:
         if ch == "telegram":
             tg = TelegramService.from_vault(cfg)
-            fallback_master_tg = tg._config.allowed_chat_id
+            fallback_channels["telegram"] = str(tg._config.allowed_chat_id)
             adapters["telegram"] = TelegramChannelAdapter(tg)
+        elif ch == "slack":
+            slack_adapter = SlackChannelAdapter.from_vault(cfg)
+            if slack_adapter._config.master_user_id:
+                fallback_channels["slack"] = slack_adapter._config.master_user_id
+            adapters["slack"] = slack_adapter
         else:
             print(
                 json.dumps(
                     {
                         "ok": False,
-                        "error": f"아직 구현되지 않은 채널입니다: '{ch}' (현재 지원: telegram)",
+                        "error": f"지원하지 않는 채널입니다: '{ch}' (지원: telegram, slack)",
                     },
                     ensure_ascii=False,
                     indent=2,
@@ -509,9 +611,17 @@ def cmd_gateway(
             )
             return 1
 
+    fallback_master = UserProfile(
+        user_id="master",
+        display_name="Master",
+        role=ROLE_MASTER,
+        channels=fallback_channels,
+        default_channel=selected[0] if selected else "telegram",
+        enabled=True,
+    )
     registry = UserRegistry(
         cfg.users_registry_path,
-        fallback_master=build_default_master_profile(telegram_chat_id=fallback_master_tg),
+        fallback_master=fallback_master,
     )
     broker = InteractionBroker(cfg.app_state_dir("interaction_broker"))
     backend = AgyCliBackend(
@@ -716,7 +826,30 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_user_init.add_argument("--name", default=None, help="표시 이름 (미지정 시 카탈로그 me 이름)")
     p_user_init.add_argument("--telegram-id", default=None, help="텔레그램 chat_id 직접 지정")
+    p_user_init.add_argument("--slack-id", default=None, help="슬랙 user_id(U...) 직접 지정")
     p_user_init.add_argument("--daouoffice-name", default=None, help="다우오피스 이름")
+    p_user_init.add_argument("--default-channel", default=None, help="기본 채널 (telegram 또는 slack)")
+
+    p_slack_users = sub.add_parser(
+        "slack-find-users",
+        help="Slack 워크스페이스 사용자 목록 조회 (users.json 등록용 U... ID 확인)",
+    )
+    p_slack_users.add_argument("--query", default=None, help="이름/아이디 검색어")
+
+    p_slack_send = sub.add_parser("slack-send", help="Slack DM/채널 메시지 발송 테스트")
+    p_slack_send.add_argument("text", help="발송할 메시지 내용")
+    p_slack_send.add_argument("--target", default=None, help="대상 Slack user_id(U...) 또는 channel_id(D...)")
+
+    p_slack_app = sub.add_parser("slack-approval", help="Slack Block Kit [승인/거절] 버튼 테스트")
+    p_slack_app.add_argument("summary", help="승인 요청 요약 메시지")
+    p_slack_app.add_argument("--target", default=None, help="대상 Slack user_id(U...) 또는 channel_id(D...)")
+    p_slack_app.add_argument("--timeout", type=int, default=300, help="대기 시간(초)")
+
+    p_slack_otp = sub.add_parser("slack-ask-otp", help="Slack 모달 OTP 입력 요청 테스트")
+    p_slack_otp.add_argument("--prompt", default="🔐 OTP 인증 코드를 입력해 주세요.", help="안내 문구")
+    p_slack_otp.add_argument("--target", default=None, help="대상 Slack user_id(U...) 또는 channel_id(D...)")
+    p_slack_otp.add_argument("--timeout", type=int, default=120, help="대기 시간(초)")
+    p_slack_otp.add_argument("--digits", type=int, default=6, help="숫자 자릿수 (0 이하 시 자유 형식)")
 
     sub.add_parser("user-list", help="등록된 멀티유저 목록(users.json) 조회")
 
@@ -852,7 +985,23 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_user_init(
             display_name=args.name,
             telegram_id=args.telegram_id,
+            slack_id=args.slack_id,
             daouoffice_name=args.daouoffice_name,
+            default_channel=args.default_channel,
+        )
+    if args.command == "slack-find-users":
+        return cmd_slack_find_users(query=args.query)
+    if args.command == "slack-send":
+        return cmd_slack_send(args.text, target_id=args.target)
+    if args.command == "slack-approval":
+        return cmd_slack_approval(args.summary, target_id=args.target, timeout=args.timeout)
+    if args.command == "slack-ask-otp":
+        digits = args.digits if args.digits > 0 else None
+        return cmd_slack_ask_otp(
+            args.prompt,
+            target_id=args.target,
+            timeout=args.timeout,
+            digits=digits,
         )
     if args.command == "user-list":
         return cmd_user_list()

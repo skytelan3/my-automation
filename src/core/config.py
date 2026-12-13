@@ -13,6 +13,7 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
 DEFAULT_GCP_PROJECT_ID = "gen-lang-client-0110924032"
 DEFAULT_DAOUOFFICE_SECRET_NAME = "daouoffice-credentials"
 DEFAULT_TELEGRAM_SECRET_NAME = "telegram-bot-config"
+DEFAULT_SLACK_SECRET_NAME = "slack-bot-config"
 DEFAULT_DAOUOFFICE_LOGIN_URL = "https://watchtek.daouoffice.com/login"
 _SAFE_SEGMENT_RE = re.compile(r"^[a-zA-Z0-9_-]{1,64}$")
 
@@ -39,6 +40,7 @@ class AppConfig:
     telegram_secret_name: str
     daouoffice_secret_name: str
     daouoffice_login_url: str
+    slack_secret_name: str = DEFAULT_SLACK_SECRET_NAME
 
     @property
     def users_registry_path(self) -> Path:
@@ -104,4 +106,5 @@ def load_config(runtime_dir: Path | None = None) -> AppConfig:
         daouoffice_login_url=_setting(
             "DAOUOFFICE_LOGIN_URL", DEFAULT_DAOUOFFICE_LOGIN_URL
         ),
+        slack_secret_name=_setting("SLACK_SECRET_NAME", DEFAULT_SLACK_SECRET_NAME),
     )

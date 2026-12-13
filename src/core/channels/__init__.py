@@ -6,10 +6,12 @@ from src.core.channels.base import (
     ChannelError,
     IncomingCallback,
     IncomingMessage,
+    IncomingOtpSubmission,
     InteractionChannel,
     SendResult,
 )
 from src.core.channels.router import ChannelRouter
+from src.core.channels.slack import SlackApiError, SlackChannelAdapter
 from src.core.channels.telegram import TelegramChannelAdapter
 
 __all__ = [
@@ -19,7 +21,10 @@ __all__ = [
     "ChannelRouter",
     "IncomingCallback",
     "IncomingMessage",
+    "IncomingOtpSubmission",
     "InteractionChannel",
     "SendResult",
+    "SlackApiError",
+    "SlackChannelAdapter",
     "TelegramChannelAdapter",
 ]

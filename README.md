@@ -19,7 +19,7 @@
   - `src/core/identity.py` / `src/core/authz.py`: `UserRegistry`(`users.json`), `RequestContext`, RBAC(`PermissionDeniedError`)
   - `src/core/vault.py`: 범용 GCP Secret Manager 연동 (`__repr__` 마스킹, 평문 비밀 AI 노출 차단)
   - `src/core/broker.py` (`telegram_broker.py` 호환): `(channel, user_id, target_id)` 단위 파일 기반 상호작용 브로커
-  - `src/core/channels/`: 채널 추상화(`InteractionChannel`, `ChannelAdapter`, `BoundChannel`), `TelegramChannelAdapter`, `ChannelRouter`
+  - `src/core/channels/`: 채널 추상화(`InteractionChannel`, `ChannelAdapter`, `BoundChannel`), `TelegramChannelAdapter`, `SlackChannelAdapter`(Socket Mode · Block Kit · Modal OTP), `ChannelRouter`
   - `src/core/telegram.py`: Telegram Bot API 클라이언트 (OTP 입력 자동 삭제, 인라인 승인 버튼, 브로커 연동)
   - `src/core/gateway.py` (`telegram_bridge.py` 호환): 멀티채널·멀티유저 `AutomationGateway` & `AgyCliBackend` (`agy` CLI 백엔드)
   - `src/apps/daouoffice/`: 다우오피스 2FA 로그인(`auth.py`), 로컬 기준 정보 캐시(`catalog.py`), 팀원 업무 조회·초안·승인 등록(`worklog.py`)
@@ -41,8 +41,9 @@ Set-Location 'C:\Users\skyte\github\my-automation'
 & "$env:LOCALAPPDATA\my_automation\.venv\Scripts\python.exe" cli.py check-vault
 
 # 멀티유저 등록 예시 (선택 — 미설정 시 단일 master 모드로 호환 동작)
-& "$env:LOCALAPPDATA\my_automation\.venv\Scripts\python.exe" cli.py user-init
-& "$env:LOCALAPPDATA\my_automation\.venv\Scripts\python.exe" cli.py user-add kim --role user --name "김영희 대리" --telegram-id 123456789 --daouoffice-name "김영희"
+& "$env:LOCALAPPDATA\my_automation\.venv\Scripts\python.exe" cli.py slack-find-users
+& "$env:LOCALAPPDATA\my_automation\.venv\Scripts\python.exe" cli.py user-init --default-channel slack
+& "$env:LOCALAPPDATA\my_automation\.venv\Scripts\python.exe" cli.py user-add kim --role user --name "김영희 대리" --slack-id U0123456789 --default-channel slack --daouoffice-name "김영희"
 & "$env:LOCALAPPDATA\my_automation\.venv\Scripts\python.exe" cli.py user-list
 ```
 
@@ -50,8 +51,9 @@ Set-Location 'C:\Users\skyte\github\my-automation'
 
 ```powershell
 Set-Location 'C:\Users\skyte\github\my-automation'
-& "$env:LOCALAPPDATA\my_automation\.venv\Scripts\python.exe" cli.py gateway --channels telegram
-# 또는 기존 호환 별칭: cli.py telegram-bridge
+& "$env:LOCALAPPDATA\my_automation\.venv\Scripts\python.exe" cli.py gateway --channels slack
+# 또는 텔레그램 + 슬랙 동시 실행:
+& "$env:LOCALAPPDATA\my_automation\.venv\Scripts\python.exe" cli.py gateway --channels telegram slack
 ```
 
 - 내장 명령: `/help`, `/status`, `/sync` (`master` 전용), `/new`, `/cancel`

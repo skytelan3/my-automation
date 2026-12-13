@@ -45,6 +45,21 @@ class TelegramConfig:
 
 
 @dataclass(frozen=True)
+class SlackConfig:
+    """Slack Socket Mode bot credentials; strictly redacts bot and app tokens in repr."""
+
+    bot_token: str
+    app_token: str
+    master_user_id: str | None = None
+
+    def __repr__(self) -> str:
+        return (
+            "SlackConfig(bot_token='***', app_token='***', "
+            f"master_user_id={self.master_user_id!r})"
+        )
+
+
+@dataclass(frozen=True)
 class VaultHealthResult:
     """Non-sensitive status snapshot of GCP Secret Manager readiness."""
 
@@ -159,6 +174,44 @@ class GcpVaultService:
             ) from exc
         return TelegramConfig(bot_token=bot_token, allowed_chat_id=allowed_chat_id)
 
+    def get_slack_config(self) -> SlackConfig:
+        """Load and validate Slack bot_token, app_token, and optional master_user_id."""
+        data = self.get_secret_json(self.cfg.slack_secret_name)
+        bot_token = str(data.get("bot_token") or "").strip()
+        app_token = str(data.get("app_token") or "").strip()
+        if not bot_token:
+            raise ValueError(
+                f"Secret '{self.cfg.slack_secret_name}' must include a non-empty 'bot_token'."
+            )
+        if not app_token:
+            raise ValueError(
+                f"Secret '{self.cfg.slack_secret_name}' must include a non-empty 'app_token'."
+            )
+        if bot_token.startswith("xapp-") and app_token.startswith("xoxb-"):
+            raise ValueError(
+                f"Secret '{self.cfg.slack_secret_name}'의 'bot_token'과 'app_token' 값이 서로 바뀌어 있습니다. "
+                "bot_token은 'xoxb-', app_token은 'xapp-'로 시작해야 합니다."
+            )
+        if not bot_token.startswith("xoxb-"):
+            raise ValueError(
+                f"Secret '{self.cfg.slack_secret_name}'의 'bot_token'은 'xoxb-'로 시작해야 합니다."
+            )
+        if not app_token.startswith("xapp-"):
+            raise ValueError(
+                f"Secret '{self.cfg.slack_secret_name}'의 'app_token'은 'xapp-'로 시작해야 합니다."
+            )
+        raw_master = data.get("master_user_id")
+        master_user_id = (
+            str(raw_master).strip()
+            if raw_master is not None and str(raw_master).strip()
+            else None
+        )
+        return SlackConfig(
+            bot_token=bot_token,
+            app_token=app_token,
+            master_user_id=master_user_id,
+        )
+
     def health_check(self, secret_names: list[str] | None = None) -> VaultHealthResult:
         """Verify GCP Secret Manager connectivity and secret readiness without leaking values."""
         custom_mode = secret_names is not None
@@ -197,6 +250,14 @@ class GcpVaultService:
                         "ready": True,
                         "type": "telegram",
                         "allowed_chat_id": tg.allowed_chat_id,
+                    }
+                elif name == self.cfg.slack_secret_name:
+                    slack_cfg = self.get_slack_config()
+                    secrets_status[name] = {
+                        "ready": True,
+                        "type": "slack",
+                        "has_master_user_id": bool(slack_cfg.master_user_id),
+                        "master_user_id": slack_cfg.master_user_id,
                     }
                 elif name == self.cfg.daouoffice_secret_name:
                     creds = self.get_credentials(name, service_label="daouoffice")

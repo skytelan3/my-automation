@@ -51,6 +51,30 @@ class IncomingCallback:
     raw: dict[str, Any] = field(default_factory=dict)
 
 
+@dataclass(frozen=True)
+class IncomingOtpSubmission:
+    """Normalized OTP submission or cancellation received from an interactive channel UI (e.g., modal)."""
+
+    channel: str
+    external_user_id: str
+    chat_id: str
+    waiter_id: str
+    otp_code: str | None = None
+    cancelled: bool = False
+    message_id: str | None = None
+    is_private: bool = True
+
+    def __repr__(self) -> str:
+        otp_display = "'***'" if self.otp_code else "None"
+        return (
+            f"IncomingOtpSubmission(channel={self.channel!r}, "
+            f"external_user_id={self.external_user_id!r}, chat_id={self.chat_id!r}, "
+            f"waiter_id={self.waiter_id!r}, otp_code={otp_display}, "
+            f"cancelled={self.cancelled!r}, message_id={self.message_id!r}, "
+            f"is_private={self.is_private!r})"
+        )
+
+
 class InteractionChannel(Protocol):
     """Protocol for outbound/interactive messaging on any communication channel."""
 
@@ -100,7 +124,7 @@ class ChannelAdapter(InteractionChannel, Protocol):
 
     def poll_events(
         self, timeout_seconds: int = 20
-    ) -> list[IncomingMessage | IncomingCallback]: ...
+    ) -> list[IncomingMessage | IncomingCallback | IncomingOtpSubmission]: ...
 
 
 class BoundChannel:

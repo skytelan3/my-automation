@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import Callable
 
 from src.core.channels.base import BoundChannel, ChannelAdapter, ChannelError
+from src.core.channels.slack import SlackChannelAdapter
 from src.core.channels.telegram import TelegramChannelAdapter
 from src.core.config import AppConfig, load_config
 from src.core.identity import RequestContext, UserRegistry
@@ -14,6 +15,10 @@ AdapterFactory = Callable[[AppConfig], ChannelAdapter]
 
 def _default_telegram_factory(cfg: AppConfig) -> ChannelAdapter:
     return TelegramChannelAdapter.from_vault(cfg)
+
+
+def _default_slack_factory(cfg: AppConfig) -> ChannelAdapter:
+    return SlackChannelAdapter.from_vault(cfg)
 
 
 class ChannelRouter:
@@ -28,7 +33,11 @@ class ChannelRouter:
         self.cfg = cfg or load_config()
         self.registry = registry or UserRegistry(self.cfg.users_registry_path)
         self._factories: dict[str, AdapterFactory] = dict(
-            adapter_factories or {"telegram": _default_telegram_factory}
+            adapter_factories
+            or {
+                "telegram": _default_telegram_factory,
+                "slack": _default_slack_factory,
+            }
         )
         self._cache: dict[str, ChannelAdapter] = {}
 

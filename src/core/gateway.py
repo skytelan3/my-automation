@@ -26,6 +26,7 @@ from src.core.channels.base import (
     ChannelError,
     IncomingCallback,
     IncomingMessage,
+    IncomingOtpSubmission,
 )
 from src.core.config import AppConfig
 from src.core.identity import (
@@ -413,9 +414,13 @@ class AutomationGateway:
             logger.debug("Best-effort send failed (%s:%s): %s", adapter.channel_name, target_id, exc)
 
     def _resolve_user_for_event(
-        self, event: IncomingMessage | IncomingCallback
+        self, event: IncomingMessage | IncomingCallback | IncomingOtpSubmission
     ) -> UserProfile | None:
-        if event.is_private and event.external_user_id != event.chat_id:
+        if (
+            event.channel == "telegram"
+            and event.is_private
+            and event.external_user_id != event.chat_id
+        ):
             return None
         return self.registry.find_by_channel(event.channel, event.external_user_id)
 
@@ -635,11 +640,71 @@ class AutomationGateway:
             return "command_cancel"
         return None
 
-    def handle_event(self, event: IncomingMessage | IncomingCallback) -> str:
+    def _handle_otp_submission(
+        self, adapter: ChannelAdapter, event: IncomingOtpSubmission
+    ) -> str:
+        user = self._resolve_user_for_event(event)
+        if user is None:
+            return "ignored_unauthorized"
+
+        waiters = self.broker.list_active_waiters(
+            "otp",
+            channel=event.channel,
+            user_id=user.user_id,
+            target_id=event.chat_id,
+        )
+        matched = next(
+            (w for w in waiters if w.get("waiter_id") == event.waiter_id),
+            None,
+        )
+        if matched is None:
+            return "stale_otp"
+
+        if event.cancelled:
+            self.broker.resolve_waiter(
+                event.waiter_id,
+                {"ok": False, "cancelled": True, "user_message_deleted": False},
+            )
+            adapter.clear_approval_buttons(event.chat_id, event.message_id)
+            if event.message_id:
+                adapter.edit_message(event.chat_id, event.message_id, "OTP 입력이 취소되었습니다.")
+            else:
+                self._best_effort_send(adapter, event.chat_id, "OTP 입력이 취소되었습니다.")
+            return "otp_routed"
+
+        self.broker.resolve_waiter(
+            event.waiter_id,
+            {
+                "ok": True,
+                "otp_code": event.otp_code,
+                "user_message_deleted": True,
+            },
+        )
+        adapter.clear_approval_buttons(event.chat_id, event.message_id)
+        if event.message_id:
+            adapter.edit_message(
+                event.chat_id,
+                event.message_id,
+                "🔐 OTP 수신 완료 (모달로 안전하게 입력되어 채팅 기록에 남지 않았습니다.)",
+            )
+        else:
+            self._best_effort_send(
+                adapter,
+                event.chat_id,
+                "🔐 OTP 수신 완료 (모달로 안전하게 입력되어 채팅 기록에 남지 않았습니다.)",
+            )
+        return "otp_routed"
+
+    def handle_event(
+        self, event: IncomingMessage | IncomingCallback | IncomingOtpSubmission
+    ) -> str:
         """Route one normalized channel event to OTP/approval waiters, commands, or user queue."""
         adapter = self.adapters.get(event.channel)
         if adapter is None:
             return "ignored_unknown_channel"
+
+        if isinstance(event, IncomingOtpSubmission):
+            return self._handle_otp_submission(adapter, event)
 
         if isinstance(event, IncomingCallback):
             return self._handle_callback(adapter, event)
@@ -906,8 +971,14 @@ class AutomationGateway:
             logger.info("AutomationGateway interrupted by user.")
             internal_stop.set()
         finally:
-            for ch_name in self.adapters:
+            for ch_name, adapter in self.adapters.items():
                 self.broker.clear_heartbeat(channel=ch_name)
+                close_fn = getattr(adapter, "close", None)
+                if callable(close_fn):
+                    try:
+                        close_fn()
+                    except Exception:
+                        logger.debug("Adapter '%s' close failed", ch_name, exc_info=True)
             for t in threads:
                 t.join(timeout=3.0)
             self.stop_worker(wait=True)
