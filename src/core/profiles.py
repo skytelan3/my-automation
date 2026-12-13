@@ -35,6 +35,7 @@ class AgentProfile:
     agent: str | None = None
     priority: int = 0
     allowed_permissions: tuple[str, ...] = ("mcp(my-automation/*)",)
+    denied_permissions: tuple[str, ...] = ()
     aliases: tuple[str, ...] = ()
     auto_match_keywords: tuple[str, ...] = ()
     extra_instructions: str = ""
@@ -69,6 +70,11 @@ class AgentProfile:
             self,
             "allowed_permissions",
             tuple(str(p).strip() for p in (self.allowed_permissions or ()) if str(p).strip()),
+        )
+        object.__setattr__(
+            self,
+            "denied_permissions",
+            tuple(str(p).strip() for p in (self.denied_permissions or ()) if str(p).strip()),
         )
         object.__setattr__(
             self,
@@ -155,6 +161,7 @@ class AgentProfile:
             agent=data.get("agent"),
             priority=int(data.get("priority", 0)),
             allowed_permissions=perms,
+            denied_permissions=tuple(data.get("denied_permissions") or ()),
             aliases=tuple(data.get("aliases") or ()),
             auto_match_keywords=tuple(data.get("auto_match_keywords") or ()),
             extra_instructions=str(data.get("extra_instructions") or ""),

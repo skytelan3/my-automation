@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import json
 from pathlib import Path
 import threading
 import time
@@ -29,7 +30,13 @@ from src.core.channels.base import (
     SendResult,
 )
 from src.core.config import AppConfig
-from src.core.gateway import AgyCliBackend, AutomationGateway, BridgeTaskResult
+from src.core.gateway import (
+    AgyCliBackend,
+    AutomationGateway,
+    BridgeTaskResult,
+    NON_MASTER_DENY_PERMISSIONS,
+    redact_sensitive_text,
+)
 from src.core.identity import (
     ROLE_MASTER,
     ROLE_USER,
@@ -1185,3 +1192,129 @@ def test_gateway_default_concurrency_slots_double_enabled_users(tmp_path: Path) 
         registry=empty_reg,
     )
     assert gw_floor.max_concurrent_users == 2
+
+
+def test_gateway_security_hardening_deny_rules_and_secret_redaction(tmp_path: Path) -> None:
+    from src.core.profiles import AgentProfileRegistry
+
+    repo_root = Path(__file__).resolve().parent.parent
+    cfg = AppConfig(
+        project_dir=repo_root,
+        runtime_dir=tmp_path,
+        state_dir=tmp_path / "state",
+        gcp_project_id="test-project",
+        gcp_credentials_path=tmp_path / "gcp-sa-key.json",
+        telegram_secret_name="telegram-bot-config",
+        daouoffice_secret_name="daouoffice-credentials",
+        daouoffice_login_url="https://watchtek.daouoffice.com/login",
+    )
+    preg = AgentProfileRegistry.from_config(cfg)
+    backend = AgyCliBackend(repo_root, agy_executable="agy", cfg=cfg)
+
+    master_ctx = RequestContext(user_id="jeon", display_name="전하늘", role=ROLE_MASTER, channel="slack", reply_target="D_M")
+    user_ctx = RequestContext(user_id="kim", display_name="김영희", role=ROLE_USER, channel="slack", reply_target="D_U")
+
+    # 1. worklog/daily/report enforce strict read/write/command/url deny even for master
+    expected_deny = [
+        "read_file(*)",
+        "write_file(*)",
+        "command(*)",
+        "read_url(*)",
+        "execute_url(*)",
+        "download_url(*)",
+    ]
+    for pname in ("worklog", "daily", "report"):
+        prof = preg.get_profile(pname)
+        assert prof is not None
+        cmd = backend.build_command("테스트", context=master_ctx, profile=prof)
+        settings = json.loads(cmd[cmd.index("--settings") + 1])
+        assert settings["permissions"]["deny"] == expected_deny
+
+    # 2. default profile: master is unrestricted, non-master is locked down
+    default_prof = preg.get_profile("default")
+    assert default_prof is not None
+    cmd_master_default = backend.build_command("코드 수정", context=master_ctx, profile=default_prof)
+    settings_master_default = json.loads(cmd_master_default[cmd_master_default.index("--settings") + 1])
+    assert "deny" not in settings_master_default["permissions"]
+
+    cmd_user_default = backend.build_command("안녕", context=user_ctx, profile=default_prof)
+    settings_user_default = json.loads(cmd_user_default[cmd_user_default.index("--settings") + 1])
+    assert settings_user_default["permissions"]["deny"] == list(NON_MASTER_DENY_PERMISSIONS)
+
+    # 3. redact_sensitive_text masks all secret classes without touching Korean worklog text
+    fake_pem = (
+        "-----BEGIN PRIVATE " + "KEY-----\n"
+        "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQCtest\n"
+        "-----END PRIVATE " + "KEY-----"
+    )
+    fake_json_pk = '{"private_key": "line1\\nline2"}'
+    fake_slack_bot = "xoxb-" + "123456789012-1234567890123-FakeSlackTokenABCDEF"
+    fake_slack_app = "xapp-" + "1-A0123456789-1234567890123-FakeSlackAppToken"
+    fake_tg = "123456789:" + "AAFakeTelegramBotToken_1234567890ab"
+    fake_cookie = "GOSSOcookie=" + "fakeSessionCookieValue12345"
+    sample = (
+        f"정상 업무 요약: 베타 통합 검증(OS) 2.5H\n"
+        f"{fake_pem}\n{fake_json_pk}\n{fake_slack_bot}\n{fake_slack_app}\n{fake_tg}\n{fake_cookie}"
+    )
+    redacted = redact_sensitive_text(sample)
+    assert "정상 업무 요약: 베타 통합 검증(OS) 2.5H" in redacted
+    assert "MIIEvQIBADAN" not in redacted
+    assert "line1\\nline2" not in redacted
+    assert "FakeSlackTokenABCDEF" not in redacted
+    assert "FakeSlackAppToken" not in redacted
+    assert "FakeTelegramBotToken" not in redacted
+    assert "fakeSessionCookieValue12345" not in redacted
+    assert "[REDACTED_PRIVATE_KEY]" in redacted
+    assert "[REDACTED_SLACK_TOKEN]" in redacted
+    assert "[REDACTED_TELEGRAM_TOKEN]" in redacted
+    assert "[REDACTED_COOKIE]" in redacted
+
+    # 4. End-to-end AutomationGateway redacts outbound messages and stored history
+    reg = UserRegistry(cfg.users_registry_path)
+    reg.upsert_user(
+        UserProfile(
+            user_id="kim",
+            display_name="김영희",
+            role=ROLE_USER,
+            channels={"telegram": "20002"},
+            default_channel="telegram",
+        )
+    )
+    adapter = _MemoryAdapter()
+
+    class _LeakyBackend:
+        def run_task(self, *_args: Any, **_kwargs: Any) -> BridgeTaskResult:
+            return BridgeTaskResult(
+                ok=True,
+                response=f"결과:\n{fake_pem}\n토큰: {fake_slack_bot}",
+                conversation_id="conv-leak-1",
+                duration_seconds=0.1,
+            )
+
+    gw = AutomationGateway(
+        cfg=cfg,
+        adapters={"telegram": adapter},
+        backend=_LeakyBackend(),
+        registry=reg,
+        progress_interval_seconds=0.0,
+    )
+    gw.start_worker()
+    try:
+        gw.handle_event(
+            IncomingMessage(channel="telegram", external_user_id="20002", chat_id="20002", text="안녕")
+        )
+        gw._get_or_create_worker_state("kim").task_queue.join()
+    finally:
+        gw.stop_worker(wait=True)
+
+    delivered = "\n".join(msg for _, msg in adapter.sent)
+    assert "MIIEvQIBADAN" not in delivered
+    assert "FakeSlackTokenABCDEF" not in delivered
+    assert "[REDACTED_PRIVATE_KEY]" in delivered
+    assert "[REDACTED_SLACK_TOKEN]" in delivered
+
+    hist = gw.history.query_history(user_id="kim", period="all", limit=5)
+    stored_preview = hist["recent"][0]["response_preview"]
+    assert "MIIEvQIBADAN" not in stored_preview
+    assert "FakeSlackTokenABCDEF" not in stored_preview
+    assert "[REDACTED_PRIVATE_KEY]" in stored_preview

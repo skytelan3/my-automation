@@ -40,6 +40,53 @@ from src.core.profiles import AgentProfile, AgentProfileRegistry, validate_profi
 
 logger = logging.getLogger(__name__)
 
+_SECRET_REDACTION_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (
+        re.compile(
+            r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----"
+        ),
+        "[REDACTED_PRIVATE_KEY]",
+    ),
+    (
+        re.compile(r'-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[^\s"\']*'),
+        "[REDACTED_PRIVATE_KEY]",
+    ),
+    (
+        re.compile(r'"private_key"\s*:\s*"[^"]*"'),
+        '"private_key": "[REDACTED]"',
+    ),
+    (
+        re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{10,}\b"),
+        "[REDACTED_SLACK_TOKEN]",
+    ),
+    (
+        re.compile(r"\bxapp-[0-9]+-[A-Za-z0-9-]{10,}\b"),
+        "[REDACTED_SLACK_TOKEN]",
+    ),
+    (
+        re.compile(r"\b\d{6,12}:[A-Za-z0-9_-]{25,}\b"),
+        "[REDACTED_TELEGRAM_TOKEN]",
+    ),
+    (
+        re.compile(r"\bAIza[0-9A-Za-z_-]{35}\b"),
+        "[REDACTED_API_KEY]",
+    ),
+    (
+        re.compile(r"""\b(?:GOSSOcookie|JSESSIONID)=[^\s;,"']{8,}"""),
+        "[REDACTED_COOKIE]",
+    ),
+)
+
+
+def redact_sensitive_text(text: str) -> str:
+    """Mask private keys, bot tokens, API keys, and session cookies before outbound delivery."""
+    if not text:
+        return text
+    out = text
+    for pattern, repl in _SECRET_REDACTION_PATTERNS:
+        out = pattern.sub(repl, out)
+    return out
+
 _BUILTIN_COMMAND_ALIASES: dict[str, str] = {
     "start": "help",
     "help": "help",
@@ -193,9 +240,12 @@ def parse_agy_stream_line(line: str) -> dict[str, Any] | None:
 
 DEFAULT_AGY_ALLOWED_PERMISSIONS = ("mcp(my-automation/*)",)
 NON_MASTER_DENY_PERMISSIONS = (
+    "read_file(*)",
     "write_file(*)",
     "command(*)",
-    "unsandboxed(*)",
+    "read_url(*)",
+    "execute_url(*)",
+    "download_url(*)",
 )
 
 
@@ -284,8 +334,13 @@ class AgyCliBackend:
         perms_obj: dict[str, list[str]] = {}
         if effective_perms:
             perms_obj["allow"] = effective_perms
+        deny_rules: list[str] = []
+        if profile and getattr(profile, "denied_permissions", None):
+            deny_rules.extend(profile.denied_permissions)
         if context is not None and not context.is_master:
-            perms_obj["deny"] = list(NON_MASTER_DENY_PERMISSIONS)
+            deny_rules.extend(NON_MASTER_DENY_PERMISSIONS)
+        if deny_rules:
+            perms_obj["deny"] = list(dict.fromkeys(deny_rules))
         if perms_obj:
             settings_payload = json.dumps(
                 {"permissions": perms_obj},
@@ -1278,7 +1333,7 @@ class AutomationGateway:
             now = time.monotonic()
             if (now - last_edit_at[0]) < self.progress_interval_seconds:
                 return
-            if adapter.edit_message(target, status_msg_id, stage_text):
+            if adapter.edit_message(target, status_msg_id, redact_sensitive_text(stage_text)):
                 last_edit_at[0] = now
 
         profile_key = profile.name if profile else None
@@ -1324,6 +1379,8 @@ class AutomationGateway:
                 tot_tok = in_tok + out_tok
                 is_est = True
 
+            safe_response = redact_sensitive_text(result.response)
+            safe_error = redact_sensitive_text(result.error) if result.error else None
             task_status = (
                 "cancelled"
                 if result.cancelled
@@ -1348,8 +1405,8 @@ class AutomationGateway:
                 cache_read_tokens=cache_tok,
                 total_tokens=tot_tok,
                 is_estimated=is_est,
-                response_preview=result.response,
-                error=result.error,
+                response_preview=safe_response,
+                error=safe_error,
             )
 
             if result.cancelled:
@@ -1357,7 +1414,7 @@ class AutomationGateway:
                 return
             if result.ok:
                 adapter.edit_message(target, status_msg_id, f"✅ 처리 완료{dur}")
-                adapter.send_long_message(result.response, target_id=target)
+                adapter.send_long_message(safe_response, target_id=target)
                 if isinstance(delegated_meta, dict):
                     req_ch = str(delegated_meta.get("requester_channel") or "").strip().lower()
                     req_target = str(delegated_meta.get("requester_target") or "").strip()
@@ -1366,7 +1423,7 @@ class AutomationGateway:
                         notify_txt = (
                             f"✅ 요청하신 MCP/자동화 수정 작업(`{delegated_meta.get('change_id')}`: "
                             f"{delegated_meta.get('title')})이 관리자 승인 및 반영 완료되었습니다.\n\n"
-                            f"{result.response}"
+                            f"{safe_response}"
                         )
                         try:
                             req_adapter.send_long_message(notify_txt, target_id=req_target)
@@ -1374,12 +1431,13 @@ class AutomationGateway:
                             logger.debug("Best-effort requester completion notice failed")
             else:
                 adapter.edit_message(target, status_msg_id, f"⚠️ 처리 중 오류 발생{dur}")
-                err_body = result.error or "알 수 없는 오류가 발생했습니다."
-                if result.response:
-                    err_body = f"{result.response}\n\n[오류] {err_body}"
+                err_body = safe_error or "알 수 없는 오류가 발생했습니다."
+                if safe_response:
+                    err_body = f"{safe_response}\n\n[오류] {err_body}"
                 adapter.send_long_message(err_body, target_id=target)
         except Exception as exc:
             logger.exception("Gateway task execution failed for user %s", ctx.user_id)
+            safe_exc = redact_sensitive_text(str(exc))
             self._record_history_safe(
                 channel=ctx.channel,
                 user_id=ctx.user_id,
@@ -1394,10 +1452,10 @@ class AutomationGateway:
                 output_tokens=0,
                 total_tokens=estimate_tokens(prompt),
                 is_estimated=True,
-                error=str(exc),
+                error=safe_exc,
             )
             adapter.edit_message(target, status_msg_id, "⚠️ 내부 오류 발생")
-            self._best_effort_send(adapter, target or "", f"⚠️ 처리 중 예외가 발생했습니다: {exc}")
+            self._best_effort_send(adapter, target or "", f"⚠️ 처리 중 예외가 발생했습니다: {safe_exc}")
         finally:
             with state.lock:
                 state.active_task = None
