@@ -51,8 +51,11 @@ from src.apps.daouoffice.catalog import (
     to_works_dept_payload,
     to_works_user_payload,
 )
+from src.core.authz import PermissionDeniedError, require_master
+from src.core.channels import ChannelError, ChannelRouter
 from src.core.config import AppConfig, load_config
-from src.core.telegram import TelegramApiError, TelegramService
+from src.core.identity import RequestContext
+from src.core.telegram import TelegramService
 
 KST = timezone(timedelta(hours=9))
 DRAFTS_FILENAME = "worklog_drafts.json"
@@ -255,39 +258,54 @@ class DaouOfficeWorklogService:
         applet_id: str = DEFAULT_WORKLOG_APPLET_ID,
         telegram: TelegramService | None = None,
         telegram_factory: Callable[[], TelegramService] | None = None,
+        channel: Any | None = None,
+        channel_factory: Callable[[], Any] | None = None,
+        context: RequestContext | None = None,
     ) -> None:
         self.cfg = cfg or load_config()
         self._injected_client = api_client
         self.applet_id = applet_id
-        self._telegram = telegram
-        self._telegram_factory = telegram_factory or (
-            lambda: TelegramService.from_vault(self.cfg)
-        )
+        self.context = context
+        self._channel = channel if channel is not None else telegram
+        if channel_factory is not None:
+            self._channel_factory = channel_factory
+        elif telegram_factory is not None:
+            self._channel_factory = telegram_factory
+        elif self.context is not None:
+            ctx = self.context
+            self._channel_factory = lambda: ChannelRouter(self.cfg).for_context(ctx)
+        else:
+            self._channel_factory = lambda: ChannelRouter(self.cfg).for_system_otp()
 
     @property
     def state_dir(self) -> Path:
-        """Directory storing DaouOffice runtime state and local catalog cache."""
+        """Directory storing shared DaouOffice runtime state and local catalog cache."""
         return self.cfg.app_state_dir("daouoffice")
 
     @property
     def storage_state_path(self) -> Path:
-        """Path to Playwright storage_state.json."""
+        """Path to Playwright storage_state.json (shared master session)."""
         return self.state_dir / DEFAULT_STORAGE_STATE_FILENAME
 
     @property
     def catalog_path(self) -> Path:
-        """Path to local non-synced worklog_catalog.json."""
+        """Path to local non-synced worklog_catalog.json (shared catalog)."""
         return self.state_dir / CATALOG_FILENAME
 
     @property
     def drafts_path(self) -> Path:
-        """Path to local pending/submitted worklog drafts JSON."""
+        """Path to pending/submitted worklog drafts JSON (isolated per user when context is set)."""
+        if self.context is not None:
+            return self.cfg.user_state_dir(self.context.user_id, "daouoffice") / DRAFTS_FILENAME
         return self.state_dir / DRAFTS_FILENAME
 
-    def _get_telegram(self) -> TelegramService:
-        if self._telegram is None:
-            self._telegram = self._telegram_factory()
-        return self._telegram
+    def _get_channel(self) -> Any:
+        if self._channel is None:
+            self._channel = self._channel_factory()
+        return self._channel
+
+    def _get_telegram(self) -> Any:
+        return self._get_channel()
 
     def _get_client(self) -> Any:
         if self._injected_client is not None:
@@ -297,6 +315,8 @@ class DaouOfficeWorklogService:
 
     def sync_catalog(self, collab_scan_pages: int = 3) -> dict[str, Any]:
         """Fetch Works schema, DX-part members, and collaborator contacts into local cache."""
+        if self.context is not None:
+            require_master(self.context, "daouoffice.sync_catalog")
         if not (0 <= collab_scan_pages <= 20):
             raise ValueError("collab_scan_pages must be between 0 and 20.")
 
@@ -647,6 +667,37 @@ class DaouOfficeWorklogService:
             json.dumps(drafts, ensure_ascii=False, indent=2), encoding="utf-8"
         )
 
+    @staticmethod
+    def _resolve_self_member_for_user(
+        catalog: dict[str, Any], ctx: RequestContext
+    ) -> dict[str, Any]:
+        members = [
+            m for m in (catalog.get("team_members") or []) if isinstance(m, dict)
+        ]
+        if ctx.daouoffice_member_id:
+            for m in members:
+                if str(m.get("id") or "") == str(ctx.daouoffice_member_id):
+                    return m
+            raise ValueError(
+                f"등록된 daouoffice_member_id({ctx.daouoffice_member_id})를 카탈로그 팀원 목록에서 찾을 수 없습니다."
+            )
+        if ctx.daouoffice_name:
+            matched = [
+                m
+                for m in members
+                if (m.get("name") or "") == ctx.daouoffice_name
+                or (m.get("full_name") or "") == ctx.daouoffice_name
+            ]
+            if len(matched) == 1:
+                return matched[0]
+            if len(matched) > 1:
+                raise ValueError(
+                    f"다우오피스 이름 '{ctx.daouoffice_name}'이 중복되어 daouoffice_member_id 지정이 필요합니다."
+                )
+        raise ValueError(
+            "일반 사용자 계정에 다우오피스 담당자(daouoffice_member_id)가 매핑되어 있지 않습니다. 관리자에게 문의해 주세요."
+        )
+
     def _build_single_draft_item(
         self,
         catalog: dict[str, Any],
@@ -740,7 +791,19 @@ class DaouOfficeWorklogService:
             sub_labels.append({"field": sec_meta.get("label") or sec_cid, "label": s2_label})
 
         assignee_names = raw_item.get("assignees")
-        if assignee_names:
+        if self.context is not None and not self.context.is_master:
+            self_member = self._resolve_self_member_for_user(catalog, self.context)
+            if assignee_names:
+                requested_members = resolve_members(catalog, list(assignee_names))
+                self_id = str(self_member.get("id") or "")
+                for req_m in requested_members:
+                    if str(req_m.get("id") or "") != self_id:
+                        raise PermissionDeniedError(
+                            "일반 사용자는 본인 명의의 업무 이력만 등록할 수 있습니다. "
+                            f"(요청된 수행자: {req_m.get('full_name') or req_m.get('name')})"
+                        )
+            matched_assignees = [self_member]
+        elif assignee_names:
             matched_assignees = resolve_members(catalog, list(assignee_names))
         else:
             me = catalog.get("me")
@@ -888,8 +951,12 @@ class DaouOfficeWorklogService:
             sub_txt = " / ".join(s["label"] for s in item.get("sub_categories") or [])
             cat_line = f"{item['category']}" + (f" > {sub_txt}" if sub_txt else "")
             hrs_txt = f"{item['hours']}H" if item.get("hours") is not None else "-"
+            assignees_txt = ", ".join(item.get("assignees") or [])
             lines.append(f"{idx}. [{item['work_date']}] {item['title']}")
-            lines.append(f"   • 분류: {cat_line} | 상태: {item['status']} | 시간: {hrs_txt}")
+            lines.append(
+                f"   • 분류: {cat_line} | 상태: {item['status']} | 시간: {hrs_txt}"
+                + (f" | 수행자: {assignees_txt}" if assignees_txt else "")
+            )
             if item.get("req_users") or item.get("req_depts"):
                 depts = ", ".join(item.get("req_depts") or [])
                 users = ", ".join(item.get("req_users") or [])
@@ -936,6 +1003,7 @@ class DaouOfficeWorklogService:
         drafts = self._load_drafts()
         drafts[draft_id] = {
             "draft_id": draft_id,
+            "owner_user_id": self.context.user_id if self.context is not None else "master",
             "status": "pending",
             "created_at": datetime.now(tz=timezone.utc).isoformat(),
             "item_count": len(summaries),
@@ -950,6 +1018,7 @@ class DaouOfficeWorklogService:
         return {
             "ok": True,
             "draft_id": draft_id,
+            "owner_user_id": self.context.user_id if self.context is not None else "master",
             "status": "pending",
             "item_count": len(summaries),
             "total_hours": total_hours,
@@ -963,11 +1032,20 @@ class DaouOfficeWorklogService:
         draft_id: str,
         approval_timeout_seconds: int = 300,
     ) -> dict[str, Any]:
-        """Request Telegram approval for a pending draft and POST to DaouOffice upon approval."""
+        """Request approval on the caller's channel for a pending draft and POST to DaouOffice upon approval."""
         drafts = self._load_drafts()
         draft = drafts.get(draft_id)
         if not isinstance(draft, dict):
             raise ValueError(f"초안 ID({draft_id!r})를 찾을 수 없습니다.")
+
+        owner_uid = draft.get("owner_user_id")
+        if (
+            self.context is not None
+            and not self.context.is_master
+            and owner_uid is not None
+            and owner_uid != self.context.user_id
+        ):
+            raise PermissionDeniedError("본인이 작성한 초안만 승인 및 등록할 수 있습니다.")
 
         if draft.get("status") == "submitted":
             return {
@@ -979,8 +1057,8 @@ class DaouOfficeWorklogService:
                 "created_docs": draft.get("created_docs") or [],
             }
 
-        tg = self._get_telegram()
-        approval = tg.request_approval(
+        channel = self._get_channel()
+        approval = channel.request_approval(
             summary=str(draft.get("telegram_preview") or f"업무 이력 초안 {draft_id} 등록 승인"),
             timeout_seconds=approval_timeout_seconds,
         )
@@ -1048,8 +1126,8 @@ class DaouOfficeWorklogService:
                 msg = f"✅ 다우오피스 업무 이력 {len(created_docs)}건 등록 완료 ({draft_id})"
                 if errors:
                     msg += f"\n⚠️ 실패 {len(errors)}건: " + "; ".join(errors)
-                tg.send_message(msg)
-            except TelegramApiError as exc:
+                channel.send_message(msg)
+            except ChannelError as exc:
                 logger.debug("Best-effort completion notification failed: %s", exc)
 
         return {

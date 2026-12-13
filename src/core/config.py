@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -13,6 +14,7 @@ DEFAULT_GCP_PROJECT_ID = "gen-lang-client-0110924032"
 DEFAULT_DAOUOFFICE_SECRET_NAME = "daouoffice-credentials"
 DEFAULT_TELEGRAM_SECRET_NAME = "telegram-bot-config"
 DEFAULT_DAOUOFFICE_LOGIN_URL = "https://watchtek.daouoffice.com/login"
+_SAFE_SEGMENT_RE = re.compile(r"^[a-zA-Z0-9_-]{1,64}$")
 
 
 def default_runtime_dir() -> Path:
@@ -38,12 +40,33 @@ class AppConfig:
     daouoffice_secret_name: str
     daouoffice_login_url: str
 
+    @property
+    def users_registry_path(self) -> Path:
+        """Return path to local non-synced users.json registry."""
+        return self.runtime_dir / "users.json"
+
     def app_state_dir(self, app_name: str) -> Path:
         """Return isolated runtime state directory for a specific app module."""
         cleaned = app_name.strip().replace("\\", "/").strip("/")
         if not cleaned or ".." in cleaned.split("/"):
             raise ValueError(f"Invalid app_name: {app_name!r}")
         return self.state_dir / cleaned
+
+    def user_state_dir(self, user_id: str, *subparts: str) -> Path:
+        """Return isolated runtime state directory scoped to a specific user_id."""
+        cleaned_uid = (user_id or "").strip()
+        if not _SAFE_SEGMENT_RE.fullmatch(cleaned_uid):
+            raise ValueError(f"Invalid user_id: {user_id!r}")
+        base = self.state_dir / "users" / cleaned_uid
+        if not subparts:
+            return base
+        validated_parts: list[str] = []
+        for part in subparts:
+            cleaned_part = (part or "").strip()
+            if not _SAFE_SEGMENT_RE.fullmatch(cleaned_part):
+                raise ValueError(f"Invalid user_state_dir subpart: {part!r}")
+            validated_parts.append(cleaned_part)
+        return base.joinpath(*validated_parts)
 
 
 def load_config(runtime_dir: Path | None = None) -> AppConfig:

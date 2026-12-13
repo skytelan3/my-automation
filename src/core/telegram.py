@@ -12,8 +12,9 @@ from typing import Any, Callable
 
 import requests
 
+from src.core.broker import InteractionBroker
 from src.core.config import AppConfig, load_config
-from src.core.telegram_broker import TelegramBroker
+from src.core.errors import ChannelError
 from src.core.vault import GcpVaultService, TelegramConfig
 
 TELEGRAM_API_BASE = "https://api.telegram.org"
@@ -47,7 +48,7 @@ def split_telegram_text(text: str, max_len: int = 3900) -> list[str]:
     return chunks
 
 
-class TelegramApiError(RuntimeError):
+class TelegramApiError(ChannelError):
     """Raised when a Telegram Bot API request fails (with bot token strictly redacted)."""
 
 
@@ -249,7 +250,7 @@ class TelegramService:
         self._clock = clock
         self._request_id_factory = request_id_factory or (lambda: uuid.uuid4().hex[:12])
         self._next_offset: int = 0
-        self._broker = TelegramBroker(broker_dir) if broker_dir is not None else None
+        self._broker = InteractionBroker(broker_dir) if broker_dir is not None else None
         self._sleep_fn = sleep_fn
 
     @classmethod
@@ -264,8 +265,11 @@ class TelegramService:
         resolved_vault = vault or GcpVaultService(resolved_cfg)
         tg_config = resolved_vault.get_telegram_config()
         if "broker_dir" not in kwargs:
-            kwargs["broker_dir"] = resolved_cfg.app_state_dir("telegram_broker")
+            kwargs["broker_dir"] = resolved_cfg.app_state_dir("interaction_broker")
         return cls(tg_config, **kwargs)
+
+    def _resolve_chat_id(self, chat_id: int | None = None) -> int:
+        return self._config.allowed_chat_id if chat_id is None else int(chat_id)
 
     def _api_call(
         self,
@@ -311,9 +315,9 @@ class TelegramService:
         except TelegramApiError as exc:
             logger.debug("Best-effort offset ack failed: %s", exc)
 
-    def _best_effort_send(self, text: str) -> None:
+    def _best_effort_send(self, text: str, chat_id: int | None = None) -> None:
         try:
-            self.send_message(text)
+            self.send_message(text, chat_id=chat_id)
         except TelegramApiError as exc:
             logger.debug("Best-effort Telegram message failed: %s", exc)
 
@@ -327,14 +331,17 @@ class TelegramService:
         except TelegramApiError as exc:
             logger.debug("Best-effort answerCallbackQuery failed: %s", exc)
 
-    def _best_effort_clear_keyboard(self, message_id: int | None) -> None:
+    def _best_effort_clear_keyboard(
+        self, message_id: int | None, chat_id: int | None = None
+    ) -> None:
         if message_id is None:
             return
+        resolved_chat_id = self._resolve_chat_id(chat_id)
         try:
             self._api_call(
                 "editMessageReplyMarkup",
                 {
-                    "chat_id": self._config.allowed_chat_id,
+                    "chat_id": resolved_chat_id,
                     "message_id": message_id,
                     "reply_markup": {"inline_keyboard": []},
                 },
@@ -343,14 +350,17 @@ class TelegramService:
         except TelegramApiError as exc:
             logger.debug("Best-effort editMessageReplyMarkup failed: %s", exc)
 
-    def _best_effort_delete_message(self, message_id: int | None) -> bool:
+    def _best_effort_delete_message(
+        self, message_id: int | None, chat_id: int | None = None
+    ) -> bool:
         if message_id is None:
             return False
+        resolved_chat_id = self._resolve_chat_id(chat_id)
         try:
             self._api_call(
                 "deleteMessage",
                 {
-                    "chat_id": self._config.allowed_chat_id,
+                    "chat_id": resolved_chat_id,
                     "message_id": message_id,
                 },
                 timeout=10.0,
@@ -364,12 +374,14 @@ class TelegramService:
         self,
         text: str,
         reply_markup: dict[str, Any] | None = None,
+        chat_id: int | None = None,
     ) -> TelegramSendResult:
-        """Send a message to the configured allowed_chat_id."""
+        """Send a message to the configured (or specified) Telegram chat_id."""
         if not text or not text.strip():
             raise ValueError("Message text must not be empty.")
+        resolved_chat_id = self._resolve_chat_id(chat_id)
         payload: dict[str, Any] = {
-            "chat_id": self._config.allowed_chat_id,
+            "chat_id": resolved_chat_id,
             "text": text,
         }
         if reply_markup is not None:
@@ -379,26 +391,31 @@ class TelegramService:
         message_id = result.get("message_id") if isinstance(result, dict) else None
         return TelegramSendResult(
             ok=True,
-            chat_id=self._config.allowed_chat_id,
+            chat_id=resolved_chat_id,
             message_id=message_id,
         )
 
-    def send_long_message(self, text: str) -> list[TelegramSendResult]:
+    def send_long_message(
+        self, text: str, chat_id: int | None = None
+    ) -> list[TelegramSendResult]:
         """Send potentially long text split safely within Telegram message length limits."""
         chunks = split_telegram_text(text)
         if not chunks:
             raise ValueError("Message text must not be empty.")
-        return [self.send_message(chunk) for chunk in chunks]
+        return [self.send_message(chunk, chat_id=chat_id) for chunk in chunks]
 
-    def edit_message_text(self, message_id: int | None, text: str) -> bool:
+    def edit_message_text(
+        self, message_id: int | None, text: str, chat_id: int | None = None
+    ) -> bool:
         """Best-effort update of an existing bot message (used for live progress)."""
         if message_id is None or not text or not text.strip():
             return False
+        resolved_chat_id = self._resolve_chat_id(chat_id)
         try:
             self._api_call(
                 "editMessageText",
                 {
-                    "chat_id": self._config.allowed_chat_id,
+                    "chat_id": resolved_chat_id,
                     "message_id": message_id,
                     "text": text[:4000],
                 },
@@ -415,16 +432,23 @@ class TelegramService:
         timeout_seconds: int,
         digits: int | None,
         delete_user_message: bool,
+        chat_id: int | None = None,
+        user_id: str = "master",
     ) -> OtpResult:
         assert self._broker is not None
-        sent = self.send_message(prompt)
+        resolved_chat_id = self._resolve_chat_id(chat_id)
+        sent = self.send_message(prompt, chat_id=resolved_chat_id)
         waiter_id = self._broker.create_waiter(
             "otp",
             timeout_seconds=timeout_seconds,
+            channel="telegram",
+            user_id=user_id,
+            target_id=str(resolved_chat_id),
             metadata={
                 "digits": digits,
                 "delete_user_message": delete_user_message,
                 "prompt_message_id": sent.message_id,
+                "chat_id": resolved_chat_id,
             },
         )
         deadline = self._clock() + timeout_seconds
@@ -445,7 +469,10 @@ class TelegramService:
         finally:
             self._broker.cleanup_waiter(waiter_id)
 
-        self._best_effort_send(f"⏱️ OTP 입력 시간({timeout_seconds}초)이 초과되었습니다.")
+        self._best_effort_send(
+            f"⏱️ OTP 입력 시간({timeout_seconds}초)이 초과되었습니다.",
+            chat_id=resolved_chat_id,
+        )
         return OtpResult(
             ok=False,
             timed_out=True,
@@ -459,8 +486,11 @@ class TelegramService:
         timeout_seconds: int,
         approve_label: str,
         reject_label: str,
+        chat_id: int | None = None,
+        user_id: str = "master",
     ) -> ApprovalResult:
         assert self._broker is not None
+        resolved_chat_id = self._resolve_chat_id(chat_id)
         request_id = self._request_id_factory()
         approve_data = f"approve:{request_id}"
         reject_data = f"reject:{request_id}"
@@ -474,13 +504,18 @@ class TelegramService:
                     ]
                 ]
             },
+            chat_id=resolved_chat_id,
         )
         waiter_id = self._broker.create_waiter(
             "approval",
             timeout_seconds=timeout_seconds,
+            channel="telegram",
+            user_id=user_id,
+            target_id=str(resolved_chat_id),
             metadata={
                 "request_id": request_id,
                 "message_id": sent.message_id,
+                "chat_id": resolved_chat_id,
             },
         )
         deadline = self._clock() + timeout_seconds
@@ -501,8 +536,11 @@ class TelegramService:
         finally:
             self._broker.cleanup_waiter(waiter_id)
 
-        self._best_effort_clear_keyboard(sent.message_id)
-        self._best_effort_send(f"⏱️ 승인 응답 시간({timeout_seconds}초)이 초과되었습니다.")
+        self._best_effort_clear_keyboard(sent.message_id, chat_id=resolved_chat_id)
+        self._best_effort_send(
+            f"⏱️ 승인 응답 시간({timeout_seconds}초)이 초과되었습니다.",
+            chat_id=resolved_chat_id,
+        )
         return ApprovalResult(
             ok=False,
             approved=False,
@@ -519,23 +557,28 @@ class TelegramService:
         timeout_seconds: int = 120,
         digits: int | None = 6,
         delete_user_message: bool = True,
+        chat_id: int | None = None,
+        user_id: str = "master",
     ) -> OtpResult:
-        """Prompt allowed_chat_id for an OTP code and wait via long-polling (or active broker)."""
+        """Prompt target chat_id for an OTP code and wait via long-polling (or active broker)."""
         if not (1 <= timeout_seconds <= 600):
             raise ValueError("timeout_seconds must be between 1 and 600.")
         if digits is not None and not (4 <= digits <= 12):
             raise ValueError("digits must be None or between 4 and 12.")
 
-        if self._broker is not None and self._broker.is_bridge_active():
+        resolved_chat_id = self._resolve_chat_id(chat_id)
+        if self._broker is not None and self._broker.is_bridge_active(channel="telegram"):
             return self._ask_otp_via_broker(
                 prompt=prompt,
                 timeout_seconds=timeout_seconds,
                 digits=digits,
                 delete_user_message=delete_user_message,
+                chat_id=resolved_chat_id,
+                user_id=user_id,
             )
 
         offset = self.flush_updates()
-        sent = self.send_message(prompt)
+        sent = self.send_message(prompt, chat_id=resolved_chat_id)
         deadline = self._clock() + timeout_seconds
 
         while True:
@@ -572,13 +615,13 @@ class TelegramService:
                     continue
                 chat = msg.get("chat") or {}
                 sender = msg.get("from") or {}
-                if chat.get("id") != self._config.allowed_chat_id:
+                if chat.get("id") != resolved_chat_id:
                     continue
                 if sender.get("is_bot") is True:
                     continue
                 if (
                     chat.get("type") == "private"
-                    and sender.get("id") != self._config.allowed_chat_id
+                    and sender.get("id") != resolved_chat_id
                 ):
                     continue
 
@@ -591,7 +634,7 @@ class TelegramService:
                 text = (msg.get("text") or "").strip()
                 if text.lower() in {"/cancel", "cancel", "취소"}:
                     self._ack_offset(offset)
-                    self._best_effort_send("OTP 입력이 취소되었습니다.")
+                    self._best_effort_send("OTP 입력이 취소되었습니다.", chat_id=resolved_chat_id)
                     return OtpResult(
                         ok=False,
                         cancelled=True,
@@ -602,14 +645,15 @@ class TelegramService:
                     normalized = re.sub(r"[\s-]+", "", text)
                     if re.fullmatch(rf"\d{{{digits}}}", normalized):
                         deleted = (
-                            self._best_effort_delete_message(user_msg_id)
+                            self._best_effort_delete_message(user_msg_id, chat_id=resolved_chat_id)
                             if delete_user_message
                             else False
                         )
                         self._ack_offset(offset)
                         if deleted:
                             self._best_effort_send(
-                                "🔐 OTP 수신 완료 (보안을 위해 입력 메시지를 삭제했습니다.)"
+                                "🔐 OTP 수신 완료 (보안을 위해 입력 메시지를 삭제했습니다.)",
+                                chat_id=resolved_chat_id,
                             )
                         return OtpResult(
                             ok=True,
@@ -618,22 +662,24 @@ class TelegramService:
                             user_message_deleted=deleted,
                         )
                     if delete_user_message:
-                        self._best_effort_delete_message(user_msg_id)
+                        self._best_effort_delete_message(user_msg_id, chat_id=resolved_chat_id)
                     self._best_effort_send(
-                        f"⚠️ {digits}자리 숫자 OTP를 다시 입력해 주세요. (취소: /cancel)"
+                        f"⚠️ {digits}자리 숫자 OTP를 다시 입력해 주세요. (취소: /cancel)",
+                        chat_id=resolved_chat_id,
                     )
                     continue
 
                 if text:
                     deleted = (
-                        self._best_effort_delete_message(user_msg_id)
+                        self._best_effort_delete_message(user_msg_id, chat_id=resolved_chat_id)
                         if delete_user_message
                         else False
                     )
                     self._ack_offset(offset)
                     if deleted:
                         self._best_effort_send(
-                            "🔐 OTP 수신 완료 (보안을 위해 입력 메시지를 삭제했습니다.)"
+                            "🔐 OTP 수신 완료 (보안을 위해 입력 메시지를 삭제했습니다.)",
+                            chat_id=resolved_chat_id,
                         )
                     return OtpResult(
                         ok=True,
@@ -643,7 +689,10 @@ class TelegramService:
                     )
 
         self._ack_offset(offset)
-        self._best_effort_send(f"⏱️ OTP 입력 시간({timeout_seconds}초)이 초과되었습니다.")
+        self._best_effort_send(
+            f"⏱️ OTP 입력 시간({timeout_seconds}초)이 초과되었습니다.",
+            chat_id=resolved_chat_id,
+        )
         return OtpResult(
             ok=False,
             timed_out=True,
@@ -657,6 +706,8 @@ class TelegramService:
         timeout_seconds: int = 300,
         approve_label: str = "✅ 승인",
         reject_label: str = "❌ 거절",
+        chat_id: int | None = None,
+        user_id: str = "master",
     ) -> ApprovalResult:
         """Send an inline-button approval prompt and wait for the user's decision."""
         if not summary or not summary.strip():
@@ -664,12 +715,15 @@ class TelegramService:
         if not (1 <= timeout_seconds <= 1800):
             raise ValueError("timeout_seconds must be between 1 and 1800.")
 
-        if self._broker is not None and self._broker.is_bridge_active():
+        resolved_chat_id = self._resolve_chat_id(chat_id)
+        if self._broker is not None and self._broker.is_bridge_active(channel="telegram"):
             return self._request_approval_via_broker(
                 summary=summary,
                 timeout_seconds=timeout_seconds,
                 approve_label=approve_label,
                 reject_label=reject_label,
+                chat_id=resolved_chat_id,
+                user_id=user_id,
             )
 
         request_id = self._request_id_factory()
@@ -687,6 +741,7 @@ class TelegramService:
                     ]
                 ]
             },
+            chat_id=resolved_chat_id,
         )
         deadline = self._clock() + timeout_seconds
 
@@ -727,8 +782,8 @@ class TelegramService:
                 cq_chat = cq_msg.get("chat") or {}
                 cq_from = cq.get("from") or {}
                 if (
-                    cq_chat.get("id") != self._config.allowed_chat_id
-                    or cq_from.get("id") != self._config.allowed_chat_id
+                    cq_chat.get("id") != resolved_chat_id
+                    or cq_from.get("id") != resolved_chat_id
                 ):
                     continue
 
@@ -742,7 +797,7 @@ class TelegramService:
                             cq_id,
                             "승인되었습니다." if approved else "거절되었습니다.",
                         )
-                    self._best_effort_clear_keyboard(sent.message_id)
+                    self._best_effort_clear_keyboard(sent.message_id, chat_id=resolved_chat_id)
                     self._ack_offset(offset)
                     return ApprovalResult(
                         ok=True,
@@ -755,8 +810,11 @@ class TelegramService:
                 if cq_id:
                     self._best_effort_answer_callback(cq_id, "이미 만료된 요청입니다.")
 
-        self._best_effort_clear_keyboard(sent.message_id)
-        self._best_effort_send(f"⏱️ 승인 응답 시간({timeout_seconds}초)이 초과되었습니다.")
+        self._best_effort_clear_keyboard(sent.message_id, chat_id=resolved_chat_id)
+        self._best_effort_send(
+            f"⏱️ 승인 응답 시간({timeout_seconds}초)이 초과되었습니다.",
+            chat_id=resolved_chat_id,
+        )
         self._ack_offset(offset)
         return ApprovalResult(
             ok=False,

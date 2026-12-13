@@ -8,11 +8,15 @@ from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 import logging
 from pathlib import Path
+import threading
 import time
 from typing import Any, Callable
 from urllib.parse import urlsplit
 
+from src.core.authz import PermissionDeniedError
+from src.core.channels import ChannelError, ChannelRouter
 from src.core.config import AppConfig, load_config
+from src.core.identity import RequestContext
 from src.core.telegram import TelegramService
 from src.core.vault import GcpVaultService, mask_identifier
 
@@ -44,6 +48,7 @@ _LOGIN_ERROR_KEYWORDS = (
 )
 
 logger = logging.getLogger(__name__)
+_LOGIN_LOCK = threading.Lock()
 
 
 class DaouOfficeAuthError(RuntimeError):
@@ -543,7 +548,7 @@ def _default_browser_runner(
 
 
 class DaouOfficeAuthService:
-    """Handles DaouOffice session reuse, Vault credential login, and Telegram 2FA."""
+    """Handles DaouOffice session reuse, Vault credential login, and master-routed 2FA."""
 
     def __init__(
         self,
@@ -551,6 +556,9 @@ class DaouOfficeAuthService:
         vault: GcpVaultService | None = None,
         telegram: TelegramService | None = None,
         telegram_factory: Callable[[], TelegramService] | None = None,
+        channel: Any | None = None,
+        channel_factory: Callable[[], Any] | None = None,
+        context: RequestContext | None = None,
         browser_runner: Callable[[bool, Path | None, Callable[[Any, Any], Any]], Any] | None = None,
         probe_timeout_ms: int = 8000,
         probe_min_settle_ms: int = 1000,
@@ -558,10 +566,14 @@ class DaouOfficeAuthService:
     ) -> None:
         self.cfg = cfg or load_config()
         self.vault = vault or GcpVaultService(self.cfg)
-        self._telegram = telegram
-        self._telegram_factory = telegram_factory or (
-            lambda: TelegramService.from_vault(self.cfg, self.vault)
-        )
+        self.context = context
+        self._channel = channel if channel is not None else telegram
+        if channel_factory is not None:
+            self._channel_factory = channel_factory
+        elif telegram_factory is not None:
+            self._channel_factory = telegram_factory
+        else:
+            self._channel_factory = lambda: ChannelRouter(self.cfg).for_system_otp()
         self._browser_runner = browser_runner or _default_browser_runner
         self._probe_timeout_ms = probe_timeout_ms
         self._probe_min_settle_ms = probe_min_settle_ms
@@ -587,10 +599,13 @@ class DaouOfficeAuthService:
         """Target authenticated home URL on the same origin."""
         return f"{extract_origin(self.login_url)}/home"
 
-    def _get_telegram(self) -> TelegramService:
-        if self._telegram is None:
-            self._telegram = self._telegram_factory()
-        return self._telegram
+    def _get_channel(self) -> Any:
+        if self._channel is None:
+            self._channel = self._channel_factory()
+        return self._channel
+
+    def _get_telegram(self) -> Any:
+        return self._get_channel()
 
     def _is_authenticated_snapshot(self, snapshot: dict[str, Any]) -> bool:
         current_url = str(snapshot.get("url") or "")
@@ -700,7 +715,37 @@ class DaouOfficeAuthService:
             raise ValueError("otp_timeout_seconds must be between 1 and 600.")
         if not (1 <= max_otp_attempts <= 5):
             raise ValueError("max_otp_attempts must be between 1 and 5.")
+        if force_relogin and self.context is not None and not self.context.is_master:
+            raise PermissionDeniedError(
+                "강제 재로그인(force_relogin)은 관리자(master)만 수행할 수 있습니다."
+            )
 
+        with _LOGIN_LOCK:
+            return self._login_locked(
+                force_relogin=force_relogin,
+                otp_timeout_seconds=otp_timeout_seconds,
+                max_otp_attempts=max_otp_attempts,
+                headless=headless,
+            )
+
+    def _notify_user_waiting_for_master_otp(self) -> None:
+        if self.context is None or self.context.is_master or not self.context.reply_target:
+            return
+        try:
+            user_ch = ChannelRouter(self.cfg).for_context(self.context)
+            user_ch.send_message(
+                "⏳ 다우오피스 시스템 세션이 만료되어 관리자(master) 2차 인증 갱신을 대기하고 있습니다..."
+            )
+        except (ChannelError, ValueError, RuntimeError) as exc:
+            logger.debug("Best-effort user wait notification failed: %s", exc)
+
+    def _login_locked(
+        self,
+        force_relogin: bool,
+        otp_timeout_seconds: int,
+        max_otp_attempts: int,
+        headless: bool,
+    ) -> DaouOfficeLoginResult:
         state_path_str = str(self.storage_state_path)
         if not force_relogin and self.storage_state_path.is_file():
             try:
@@ -795,15 +840,21 @@ class DaouOfficeAuthService:
                 )
 
             if has_otp_signals(post_snap):
-                tg = self._get_telegram()
+                self._notify_user_waiting_for_master_otp()
+                otp_channel = self._get_channel()
+                requester_prefix = (
+                    f"[요청: {self.context.display_name}({self.context.user_id})] "
+                    if self.context is not None and not self.context.is_master
+                    else ""
+                )
                 current_snap = post_snap
                 for attempt in range(1, max_otp_attempts + 1):
                     prompt = (
-                        "🔐 다우오피스 2차 인증(OTP) 6자리 숫자를 입력해 주세요. (취소: /cancel)"
+                        f"🔐 {requester_prefix}다우오피스 2차 인증(OTP) 6자리 숫자를 입력해 주세요. (취소: /cancel)"
                         if attempt == 1
-                        else f"⚠️ 다우오피스 OTP 인증이 실패했습니다. 6자리 숫자를 다시 입력해 주세요. ({attempt}/{max_otp_attempts}회, 취소: /cancel)"
+                        else f"⚠️ {requester_prefix}다우오피스 OTP 인증이 실패했습니다. 6자리 숫자를 다시 입력해 주세요. ({attempt}/{max_otp_attempts}회, 취소: /cancel)"
                     )
-                    otp_res = tg.ask_otp(
+                    otp_res = otp_channel.ask_otp(
                         prompt=prompt,
                         timeout_seconds=otp_timeout_seconds,
                         digits=6,

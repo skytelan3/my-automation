@@ -1,4 +1,4 @@
-"""Local CLI helper for testing Vault and inspecting my-automation MCP server."""
+"""Local CLI helper for Vault, user registry, MCP inspection, and gateway daemon."""
 
 from __future__ import annotations
 
@@ -9,6 +9,7 @@ import json
 import logging
 from pathlib import Path
 import sys
+from typing import Any
 
 from src.apps.daouoffice import (
     DaouOfficeAuthError,
@@ -16,9 +17,20 @@ from src.apps.daouoffice import (
     DaouOfficeWorklogError,
     DaouOfficeWorklogService,
 )
+from src.apps.daouoffice.catalog import CATALOG_FILENAME, load_catalog
+from src.core.broker import InteractionBroker
+from src.core.channels import ChannelError, TelegramChannelAdapter
 from src.core.config import load_config
+from src.core.gateway import AgyCliBackend, AutomationGateway
+from src.core.identity import (
+    ROLE_MASTER,
+    ROLE_USER,
+    UserProfile,
+    UserRegistry,
+    build_default_master_profile,
+)
 from src.core.telegram import TelegramApiError, TelegramService, discover_chat_ids
-from src.core.telegram_bridge import AgyCliBackend, TelegramBridge
+from src.core.telegram_bridge import TelegramBridge
 from src.core.vault import GcpVaultService
 from src.mcp_server import mcp
 
@@ -65,6 +77,7 @@ def cmd_mcp_info() -> int:
         ],
         "project_dir": str(cfg.project_dir),
         "runtime_dir": str(cfg.runtime_dir),
+        "users_registry_path": str(cfg.users_registry_path),
         "gcp_project_id": cfg.gcp_project_id,
         "gcp_credentials_path": str(cfg.gcp_credentials_path),
     }
@@ -96,7 +109,7 @@ def cmd_telegram_send(text: str) -> int:
     """Send a test message using telegram-bot-config from GCP Secret Manager."""
     try:
         result = TelegramService.from_vault(load_config()).send_message(text)
-    except (FileNotFoundError, ValueError, TelegramApiError) as exc:
+    except (FileNotFoundError, ValueError, ChannelError) as exc:
         print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False, indent=2))
         return 1
     print(json.dumps(result.to_dict(), ensure_ascii=False, indent=2))
@@ -117,7 +130,7 @@ def cmd_telegram_ask_otp(
             digits=digits,
             delete_user_message=delete_user_message,
         )
-    except (FileNotFoundError, ValueError, TelegramApiError) as exc:
+    except (FileNotFoundError, ValueError, ChannelError) as exc:
         print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False, indent=2))
         return 1
     print(json.dumps(result.to_safe_dict(), ensure_ascii=False, indent=2))
@@ -131,98 +144,11 @@ def cmd_telegram_approval(summary: str, timeout: int) -> int:
             summary=summary,
             timeout_seconds=timeout,
         )
-    except (FileNotFoundError, ValueError, TelegramApiError) as exc:
+    except (FileNotFoundError, ValueError, ChannelError) as exc:
         print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False, indent=2))
         return 1
     print(json.dumps(result.to_dict(), ensure_ascii=False, indent=2))
     return 0 if result.ok else 1
-
-
-def cmd_daouoffice_draft(json_str: str | None = None, json_file: str | None = None) -> int:
-    """Validate and preview a worklog draft from JSON input without submitting."""
-    try:
-        if json_file:
-            raw = Path(json_file).read_text(encoding="utf-8")
-        elif json_str:
-            raw = json_str
-        else:
-            raise ValueError("--json 또는 --json-file 중 하나를 지정해야 합니다.")
-        parsed = json.loads(raw)
-        items = parsed if isinstance(parsed, list) else [parsed]
-        res = DaouOfficeWorklogService(load_config()).draft_worklogs(items=items)
-    except (FileNotFoundError, ValueError, DaouOfficeWorklogError, RuntimeError) as exc:
-        print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False, indent=2))
-        return 1
-    print(json.dumps(res, ensure_ascii=False, indent=2))
-    return 0 if res.get("ok") else 1
-
-
-def cmd_daouoffice_submit(draft_id: str, timeout: int = 300) -> int:
-    """Request Telegram approval and submit a saved worklog draft to DaouOffice."""
-    try:
-        res = DaouOfficeWorklogService(load_config()).submit_worklog_draft(
-            draft_id=draft_id, approval_timeout_seconds=timeout
-        )
-    except (
-        FileNotFoundError,
-        ValueError,
-        TelegramApiError,
-        DaouOfficeWorklogError,
-        RuntimeError,
-    ) as exc:
-        print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False, indent=2))
-        return 1
-    print(json.dumps(res, ensure_ascii=False, indent=2))
-    return 0 if res.get("ok") else 1
-
-
-def cmd_daouoffice_sync_catalog(pages: int = 3) -> int:
-    """Sync DaouOffice DX-part categories and contacts to local cache."""
-    try:
-        res = DaouOfficeWorklogService(load_config()).sync_catalog(collab_scan_pages=pages)
-    except (FileNotFoundError, ValueError, DaouOfficeWorklogError, RuntimeError) as exc:
-        print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False, indent=2))
-        return 1
-    print(json.dumps(res, ensure_ascii=False, indent=2))
-    return 0 if res.get("ok") else 1
-
-
-def cmd_daouoffice_catalog(section: str = "summary", query: str | None = None) -> int:
-    """Print cached DaouOffice worklog categories or contacts."""
-    try:
-        res = DaouOfficeWorklogService(load_config()).get_catalog_info(
-            section=section, query=query
-        )
-    except (FileNotFoundError, ValueError, DaouOfficeWorklogError, RuntimeError) as exc:
-        print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False, indent=2))
-        return 1
-    print(json.dumps(res, ensure_ascii=False, indent=2))
-    return 0 if res.get("ok") else 1
-
-
-def cmd_daouoffice_worklogs(
-    period: str = "today",
-    reference_date: str | None = None,
-    start_date: str | None = None,
-    end_date: str | None = None,
-    member_names: list[str] | None = None,
-    include_details: bool | None = None,
-) -> int:
-    """Query DX-part team worklogs for today, week, month, or custom range."""
-    try:
-        res = DaouOfficeWorklogService(load_config()).get_team_worklogs(
-            period=period,
-            reference_date=reference_date,
-            start_date=start_date,
-            end_date=end_date,
-            member_names=member_names,
-            include_details=include_details,
-        )
-    except (FileNotFoundError, ValueError, DaouOfficeWorklogError, RuntimeError) as exc:
-        print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False, indent=2))
-        return 1
-    print(json.dumps(res, ensure_ascii=False, indent=2))
-    return 0 if res.get("ok") else 1
 
 
 def cmd_daouoffice_status(check_live: bool = True) -> int:
@@ -243,7 +169,7 @@ def cmd_daouoffice_login(
     headless: bool = True,
     otp_timeout: int = 120,
 ) -> int:
-    """Run DaouOffice login (session reuse or Vault credentials + Telegram OTP)."""
+    """Run DaouOffice login (session reuse or Vault credentials + master OTP)."""
     try:
         result = DaouOfficeAuthService(load_config()).login(
             force_relogin=force_relogin,
@@ -253,7 +179,7 @@ def cmd_daouoffice_login(
     except (
         FileNotFoundError,
         ValueError,
-        TelegramApiError,
+        ChannelError,
         DaouOfficeAuthError,
         RuntimeError,
     ) as exc:
@@ -283,7 +209,7 @@ def cmd_daouoffice_draft(json_str: str | None = None, json_file: str | None = No
 
 
 def cmd_daouoffice_submit(draft_id: str, timeout: int = 300) -> int:
-    """Request Telegram approval and submit a saved worklog draft to DaouOffice."""
+    """Request approval and submit a saved worklog draft to DaouOffice."""
     try:
         res = DaouOfficeWorklogService(load_config()).submit_worklog_draft(
             draft_id=draft_id, approval_timeout_seconds=timeout
@@ -291,7 +217,7 @@ def cmd_daouoffice_submit(draft_id: str, timeout: int = 300) -> int:
     except (
         FileNotFoundError,
         ValueError,
-        TelegramApiError,
+        ChannelError,
         DaouOfficeWorklogError,
         RuntimeError,
     ) as exc:
@@ -348,6 +274,310 @@ def cmd_daouoffice_worklogs(
         return 1
     print(json.dumps(res, ensure_ascii=False, indent=2))
     return 0 if res.get("ok") else 1
+
+
+def cmd_user_init(
+    display_name: str | None = None,
+    telegram_id: str | None = None,
+    daouoffice_name: str | None = None,
+) -> int:
+    """Initialize users.json with a default master account from Vault & catalog."""
+    cfg = load_config()
+    reg = UserRegistry(cfg.users_registry_path)
+    resolved_tg_id = telegram_id
+    if not resolved_tg_id:
+        try:
+            tg_cfg = GcpVaultService(cfg).get_telegram_config()
+            resolved_tg_id = str(tg_cfg.allowed_chat_id)
+        except Exception:
+            resolved_tg_id = None
+
+    resolved_member_id: str | None = None
+    resolved_daou_name: str | None = daouoffice_name
+    resolved_display_name = display_name
+    catalog_path = cfg.app_state_dir("daouoffice") / CATALOG_FILENAME
+    if catalog_path.is_file():
+        try:
+            cat = load_catalog(catalog_path) or {}
+            me = cat.get("me") if isinstance(cat.get("me"), dict) else None
+            if me:
+                resolved_member_id = str(me.get("id") or "") or None
+                if not resolved_daou_name:
+                    resolved_daou_name = str(me.get("name") or "") or None
+                if not resolved_display_name:
+                    resolved_display_name = (
+                        str(me.get("full_name") or me.get("name") or "") or None
+                    )
+        except ValueError:
+            pass
+
+    profile = build_default_master_profile(
+        telegram_chat_id=resolved_tg_id,
+        display_name=resolved_display_name or "Master",
+        daouoffice_member_id=resolved_member_id,
+        daouoffice_name=resolved_daou_name,
+    )
+    try:
+        saved = reg.upsert_user(profile)
+    except ValueError as exc:
+        print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False, indent=2))
+        return 1
+
+    print(
+        json.dumps(
+            {
+                "ok": True,
+                "registry_path": str(cfg.users_registry_path),
+                "user": saved.to_dict(),
+            },
+            ensure_ascii=False,
+            indent=2,
+        )
+    )
+    return 0
+
+
+def cmd_user_list() -> int:
+    """List all registered users from %LOCALAPPDATA%\\my_automation\\users.json."""
+    cfg = load_config()
+    reg = UserRegistry(cfg.users_registry_path)
+    if not reg.exists():
+        print(
+            json.dumps(
+                {
+                    "ok": True,
+                    "registry_exists": False,
+                    "registry_path": str(cfg.users_registry_path),
+                    "users": [],
+                    "hint": "아직 users.json이 없습니다. `cli.py user-init`으로 초기 master를 생성할 수 있습니다.",
+                },
+                ensure_ascii=False,
+                indent=2,
+            )
+        )
+        return 0
+    users = [u.to_dict() for u in reg.list_users(include_disabled=True)]
+    print(
+        json.dumps(
+            {
+                "ok": True,
+                "registry_exists": True,
+                "registry_path": str(cfg.users_registry_path),
+                "count": len(users),
+                "users": users,
+            },
+            ensure_ascii=False,
+            indent=2,
+        )
+    )
+    return 0
+
+
+def cmd_user_add(
+    user_id: str,
+    role: str,
+    display_name: str,
+    telegram_id: str | None = None,
+    slack_id: str | None = None,
+    daouoffice_id: str | None = None,
+    daouoffice_name: str | None = None,
+    default_channel: str = "telegram",
+    disabled: bool = False,
+) -> int:
+    """Add or update a user in users.json (auto-resolving daouoffice_id from catalog if name given)."""
+    cfg = load_config()
+    reg = UserRegistry(cfg.users_registry_path)
+
+    resolved_member_id = daouoffice_id
+    resolved_daou_name = daouoffice_name
+    if not resolved_member_id and resolved_daou_name:
+        catalog_path = cfg.app_state_dir("daouoffice") / CATALOG_FILENAME
+        if catalog_path.is_file():
+            cat = load_catalog(catalog_path) or {}
+            matches = [
+                m
+                for m in (cat.get("team_members") or [])
+                if isinstance(m, dict)
+                and (
+                    m.get("name") == resolved_daou_name
+                    or m.get("full_name") == resolved_daou_name
+                )
+            ]
+            if len(matches) == 1:
+                resolved_member_id = str(matches[0].get("id") or "") or None
+                resolved_daou_name = str(matches[0].get("name") or resolved_daou_name)
+            elif len(matches) > 1:
+                print(
+                    json.dumps(
+                        {
+                            "ok": False,
+                            "error": f"다우오피스 이름 '{resolved_daou_name}'이 여러 명과 일치합니다. --daouoffice-id를 직접 지정해 주세요.",
+                        },
+                        ensure_ascii=False,
+                        indent=2,
+                    )
+                )
+                return 1
+
+    channels: dict[str, str] = {}
+    if telegram_id:
+        channels["telegram"] = telegram_id.strip()
+    if slack_id:
+        channels["slack"] = slack_id.strip()
+
+    try:
+        profile = UserProfile(
+            user_id=user_id,
+            display_name=display_name,
+            role=role,
+            channels=channels,
+            daouoffice_member_id=resolved_member_id,
+            daouoffice_name=resolved_daou_name,
+            default_channel=default_channel,
+            enabled=not disabled,
+        )
+        saved = reg.upsert_user(profile)
+    except ValueError as exc:
+        print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False, indent=2))
+        return 1
+
+    print(
+        json.dumps(
+            {
+                "ok": True,
+                "registry_path": str(cfg.users_registry_path),
+                "user": saved.to_dict(),
+            },
+            ensure_ascii=False,
+            indent=2,
+        )
+    )
+    return 0
+
+
+def cmd_user_remove(user_id: str) -> int:
+    """Remove a user from users.json."""
+    cfg = load_config()
+    reg = UserRegistry(cfg.users_registry_path)
+    try:
+        removed = reg.remove_user(user_id)
+    except ValueError as exc:
+        print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False, indent=2))
+        return 1
+    print(
+        json.dumps(
+            {"ok": removed, "user_id": user_id, "removed": removed},
+            ensure_ascii=False,
+            indent=2,
+        )
+    )
+    return 0 if removed else 1
+
+
+def cmd_gateway(
+    channels: list[str] | None = None,
+    mode: str = "auto",
+    model: str | None = None,
+    poll_timeout: int = 20,
+    task_timeout: int = 600,
+) -> int:
+    """Start the multi-channel / multi-user AutomationGateway daemon."""
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+    )
+    cfg = load_config()
+    selected = [c.strip().lower() for c in (channels or ["telegram"]) if c.strip()]
+    adapters: dict[str, Any] = {}
+    fallback_master_tg: int | None = None
+
+    for ch in selected:
+        if ch == "telegram":
+            tg = TelegramService.from_vault(cfg)
+            fallback_master_tg = tg._config.allowed_chat_id
+            adapters["telegram"] = TelegramChannelAdapter(tg)
+        else:
+            print(
+                json.dumps(
+                    {
+                        "ok": False,
+                        "error": f"아직 구현되지 않은 채널입니다: '{ch}' (현재 지원: telegram)",
+                    },
+                    ensure_ascii=False,
+                    indent=2,
+                )
+            )
+            return 1
+
+    registry = UserRegistry(
+        cfg.users_registry_path,
+        fallback_master=build_default_master_profile(telegram_chat_id=fallback_master_tg),
+    )
+    broker = InteractionBroker(cfg.app_state_dir("interaction_broker"))
+    backend = AgyCliBackend(
+        project_dir=cfg.project_dir,
+        mode=mode,
+        model=model,
+        timeout_seconds=task_timeout,
+    )
+    exe = backend._resolve_executable()
+    users_count = len(registry.list_users(include_disabled=False))
+    print(
+        f"[my-automation] AutomationGateway를 시작합니다.\n"
+        f"  - workspace : {cfg.project_dir}\n"
+        f"  - agy cli   : {exe} (mode={mode})\n"
+        f"  - channels  : {', '.join(adapters.keys())}\n"
+        f"  - users     : {users_count}명 ({cfg.users_registry_path})\n"
+        f"  - broker    : {broker.broker_dir}\n"
+        "종료하려면 Ctrl+C 를 누르세요."
+    )
+    gw = AutomationGateway(
+        cfg=cfg,
+        adapters=adapters,
+        backend=backend,
+        registry=registry,
+        broker=broker,
+        poll_timeout=poll_timeout,
+    )
+    gw.run_forever()
+    return 0
+
+
+def cmd_telegram_bridge(
+    mode: str = "auto",
+    model: str | None = None,
+    poll_timeout: int = 20,
+    task_timeout: int = 600,
+) -> int:
+    """Start the Telegram <-> Antigravity CLI bidirectional bridge daemon."""
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+    )
+    cfg = load_config()
+    telegram = TelegramService.from_vault(cfg)
+    backend = AgyCliBackend(
+        project_dir=cfg.project_dir,
+        mode=mode,
+        model=model,
+        timeout_seconds=task_timeout,
+    )
+    exe = backend._resolve_executable()
+    print(
+        f"[my-automation] Telegram 브리지를 시작합니다.\n"
+        f"  - workspace : {cfg.project_dir}\n"
+        f"  - agy cli   : {exe} (mode={mode})\n"
+        f"  - broker    : {cfg.app_state_dir('interaction_broker')}\n"
+        "종료하려면 Ctrl+C 를 누르세요."
+    )
+    bridge = TelegramBridge(
+        cfg=cfg,
+        telegram=telegram,
+        backend=backend,
+        poll_timeout=poll_timeout,
+    )
+    bridge.run_forever()
+    return 0
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -475,14 +705,74 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_daou_submit = sub.add_parser(
         "daouoffice-submit",
-        help="텔레그램 [승인/거절] 확인 후 저장된 초안을 다우오피스에 등록",
+        help="[승인/거절] 확인 후 저장된 초안을 다우오피스에 등록",
     )
     p_daou_submit.add_argument("draft_id", help="daouoffice-draft가 발급한 초안 ID")
-    p_daou_submit.add_argument("--timeout", type=int, default=300, help="텔레그램 승인 대기 시간(초)")
+    p_daou_submit.add_argument("--timeout", type=int, default=300, help="승인 대기 시간(초)")
+
+    p_user_init = sub.add_parser(
+        "user-init",
+        help="Vault 및 다우오피스 카탈로그를 바탕으로 초기 master 계정(users.json) 생성",
+    )
+    p_user_init.add_argument("--name", default=None, help="표시 이름 (미지정 시 카탈로그 me 이름)")
+    p_user_init.add_argument("--telegram-id", default=None, help="텔레그램 chat_id 직접 지정")
+    p_user_init.add_argument("--daouoffice-name", default=None, help="다우오피스 이름")
+
+    sub.add_parser("user-list", help="등록된 멀티유저 목록(users.json) 조회")
+
+    p_user_add = sub.add_parser(
+        "user-add",
+        help="사용자 추가 또는 수정 (master / user 역할 및 채널 ID 매핑)",
+    )
+    p_user_add.add_argument("user_id", help="내부 사용자 ID (영문·숫자·_-)")
+    p_user_add.add_argument(
+        "--role",
+        choices=[ROLE_MASTER, ROLE_USER],
+        default=ROLE_USER,
+        help="권한 역할 (master 또는 user)",
+    )
+    p_user_add.add_argument("--name", required=True, help="표시 이름 (예: 홍길동 대리)")
+    p_user_add.add_argument("--telegram-id", default=None, help="텔레그램 user/chat ID")
+    p_user_add.add_argument("--slack-id", default=None, help="향후 Slack user/DM ID")
+    p_user_add.add_argument("--daouoffice-id", default=None, help="다우오피스 팀원 ID")
+    p_user_add.add_argument(
+        "--daouoffice-name",
+        default=None,
+        help="다우오피스 이름 (로컬 카탈로그에서 ID 자동 조회)",
+    )
+    p_user_add.add_argument(
+        "--default-channel",
+        default="telegram",
+        help="기본 알림/승인 채널 (기본: telegram)",
+    )
+    p_user_add.add_argument("--disabled", action="store_true", help="비활성 상태로 등록")
+
+    p_user_rm = sub.add_parser("user-remove", help="users.json에서 사용자 제거")
+    p_user_rm.add_argument("user_id", help="제거할 사용자 ID")
+
+    p_gw = sub.add_parser(
+        "gateway",
+        help="멀티채널·멀티유저 AutomationGateway 데몬 실행",
+    )
+    p_gw.add_argument(
+        "--channels",
+        nargs="+",
+        default=["telegram"],
+        help="활성화할 채널 어댑터 목록 (기본: telegram)",
+    )
+    p_gw.add_argument(
+        "--mode",
+        choices=["auto", "accept-edits", "plan"],
+        default="auto",
+        help="Antigravity CLI 실행 모드 (기본: auto)",
+    )
+    p_gw.add_argument("--model", default=None, help="사용할 모델 지정")
+    p_gw.add_argument("--poll-timeout", type=int, default=20, help="채널 폴링 대기 시간(초)")
+    p_gw.add_argument("--task-timeout", type=int, default=600, help="단일 요청 최대 실행 시간(초)")
 
     p_tg_bridge = sub.add_parser(
         "telegram-bridge",
-        help="텔레그램 양방향 브리지 데몬 실행 (메시지 수신 -> Antigravity CLI -> 진행/결과 응답)",
+        help="텔레그램 양방향 브리지 데몬 실행 (gateway --channels telegram 호환 별칭)",
     )
     p_tg_bridge.add_argument(
         "--mode",
@@ -509,43 +799,6 @@ def build_parser() -> argparse.ArgumentParser:
     )
 
     return parser
-
-
-def cmd_telegram_bridge(
-    mode: str = "auto",
-    model: str | None = None,
-    poll_timeout: int = 20,
-    task_timeout: int = 600,
-) -> int:
-    """Start the Telegram <-> Antigravity CLI bidirectional bridge daemon."""
-    logging.basicConfig(
-        level=logging.INFO,
-        format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
-    )
-    cfg = load_config()
-    telegram = TelegramService.from_vault(cfg)
-    backend = AgyCliBackend(
-        project_dir=cfg.project_dir,
-        mode=mode,
-        model=model,
-        timeout_seconds=task_timeout,
-    )
-    exe = backend._resolve_executable()
-    print(
-        f"[my-automation] Telegram 브리지를 시작합니다.\n"
-        f"  - workspace : {cfg.project_dir}\n"
-        f"  - agy cli   : {exe} (mode={mode})\n"
-        f"  - broker    : {cfg.app_state_dir('telegram_broker')}\n"
-        "종료하려면 Ctrl+C 를 누르세요."
-    )
-    bridge = TelegramBridge(
-        cfg=cfg,
-        telegram=telegram,
-        backend=backend,
-        poll_timeout=poll_timeout,
-    )
-    bridge.run_forever()
-    return 0
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -595,6 +848,36 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_daouoffice_draft(json_str=args.json_str, json_file=args.json_file)
     if args.command == "daouoffice-submit":
         return cmd_daouoffice_submit(draft_id=args.draft_id, timeout=args.timeout)
+    if args.command == "user-init":
+        return cmd_user_init(
+            display_name=args.name,
+            telegram_id=args.telegram_id,
+            daouoffice_name=args.daouoffice_name,
+        )
+    if args.command == "user-list":
+        return cmd_user_list()
+    if args.command == "user-add":
+        return cmd_user_add(
+            user_id=args.user_id,
+            role=args.role,
+            display_name=args.name,
+            telegram_id=args.telegram_id,
+            slack_id=args.slack_id,
+            daouoffice_id=args.daouoffice_id,
+            daouoffice_name=args.daouoffice_name,
+            default_channel=args.default_channel,
+            disabled=args.disabled,
+        )
+    if args.command == "user-remove":
+        return cmd_user_remove(user_id=args.user_id)
+    if args.command == "gateway":
+        return cmd_gateway(
+            channels=args.channels,
+            mode=args.mode,
+            model=args.model,
+            poll_timeout=args.poll_timeout,
+            task_timeout=args.task_timeout,
+        )
     if args.command == "telegram-bridge":
         return cmd_telegram_bridge(
             mode=args.mode,

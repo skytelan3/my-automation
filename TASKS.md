@@ -123,7 +123,18 @@
 
 ---
 
-## 6단계: 향후 서비스 확장 (`src/apps/<service>/`)
+## 5.5단계: 멀티채널 · 멀티유저(`master`/`user`) 아키텍처 개편
 
-- [ ] 공통 `src/core/vault.py` + `src/core/telegram.py` + `telegram_bridge.py`를 그대로 재사용해 추가 서비스(예: Redmine, Jenkins, 사내 포털 등) 앱 모듈 추가
-- [ ] 필요 시 `apps/<service>/` 모듈을 유지한 채 별도 MCP 진입점으로 분리 확장 가능
+- [x] `src/core/identity.py` & `src/core/authz.py`: `UserRegistry`(`users.json`), `RequestContext` 환경변수 전파 및 RBAC(`PermissionDeniedError`) 구축
+- [x] **프록시/서비스 계정 모델 적용**: 시스템 자격증명·세션은 `master`만 소유(팀원 개인 접속정보 미보관), 다우오피스 2FA OTP는 무조건 `master` 채널로 라우팅
+- [x] `src/core/broker.py` & `src/core/channels/`: `InteractionBroker`(`(channel, user_id, target_id)` 스코프 격리), `InteractionChannel` / `ChannelAdapter` / `TelegramChannelAdapter` / `ChannelRouter` 분리
+- [x] `src/core/gateway.py`: 채널 중립 `AutomationGateway`(사용자별 큐·동시 실행·대화 세션 격리·`/sync` master 전용 제어) 및 하위 호환 `TelegramBridge` 래퍼
+- [x] `src/apps/daouoffice/`: 일반 `user`는 팀 전체 조회 허용, 등록/초안/승인은 본인 명의·본인 폴더(`state/users/<user_id>/`)·본인 채널로 코드 강제
+- [x] `src/mcp_server.py` & `cli.py`: `user_whoami` 도구 추가, 전체 도구 RBAC 적용, `cli.py user-init/list/add/remove` & `cli.py gateway` 명령 추가
+
+---
+
+## 6단계: 채널 어댑터 확장 및 신규 서비스 연동 (`src/core/channels/`, `src/apps/<service>/`)
+
+- [ ] Slack 어댑터 (`src/core/channels/slack.py` — Socket Mode + Block Kit 승인 버튼) 추가
+- [ ] 공통 `vault` + `channels` + `gateway` + `identity` 기반 위에 추가 사내 서비스(예: Redmine, Jenkins, 사내 포털 등) 앱 모듈 확장

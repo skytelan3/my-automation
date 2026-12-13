@@ -1,4 +1,4 @@
-"""Antigravity MCP stdio server hub for personal service automations (my-automation)."""
+"""Antigravity MCP stdio server hub for multi-user / multi-channel automations (my-automation)."""
 
 from __future__ import annotations
 
@@ -19,8 +19,10 @@ from src.apps.daouoffice import (  # noqa: E402
     DaouOfficeWorklogError,
     DaouOfficeWorklogService,
 )
-from src.core.config import load_config  # noqa: E402
-from src.core.telegram import TelegramApiError, TelegramService  # noqa: E402
+from src.core.authz import PermissionDeniedError, require_master  # noqa: E402
+from src.core.channels import ChannelError, ChannelRouter  # noqa: E402
+from src.core.config import AppConfig, load_config  # noqa: E402
+from src.core.identity import RequestContext, UserRegistry  # noqa: E402
 from src.core.vault import GcpVaultService  # noqa: E402
 
 # MCP stdio reserves stdout exclusively for JSON-RPC frames; log to stderr only.
@@ -34,21 +36,46 @@ logger = logging.getLogger(__name__)
 mcp = MCPServer("my-automation")
 
 
+def _current_context(cfg: AppConfig) -> RequestContext:
+    registry = UserRegistry(cfg.users_registry_path)
+    return RequestContext.from_env(cfg, registry=registry)
+
+
+@mcp.tool()
+def user_whoami() -> dict[str, Any]:
+    """Return the active caller identity, role ('master' or 'user'), channel target, and DaouOffice mapping."""
+    try:
+        cfg = load_config()
+        ctx = _current_context(cfg)
+        return {"ok": True, **ctx.to_safe_dict()}
+    except (PermissionError, ValueError) as exc:
+        return {"ok": False, "error": str(exc), "permission_denied": isinstance(exc, PermissionError)}
+
+
 @mcp.tool()
 def vault_health_check(secret_names: list[str] | None = None) -> dict[str, Any]:
-    """Check GCP Secret Manager connectivity and secret readiness without exposing any secret values."""
-    cfg = load_config()
-    result = GcpVaultService(cfg).health_check(secret_names=secret_names)
-    return result.to_dict()
+    """Check GCP Secret Manager connectivity and secret readiness without exposing any secret values (master only)."""
+    try:
+        cfg = load_config()
+        ctx = _current_context(cfg)
+        require_master(ctx, "vault.health_check")
+        result = GcpVaultService(cfg).health_check(secret_names=secret_names)
+        return result.to_dict()
+    except PermissionDeniedError as exc:
+        return {"ok": False, "error": str(exc), "permission_denied": True}
+    except (PermissionError, ValueError) as exc:
+        return {"ok": False, "error": str(exc)}
 
 
 @mcp.tool()
 def telegram_send_message(text: str) -> dict[str, Any]:
-    """Send a notification message to the configured allowed Telegram chat."""
+    """Send a notification message to the current caller's active interaction channel."""
     try:
-        service = TelegramService.from_vault(load_config())
-        return service.send_message(text).to_dict()
-    except (FileNotFoundError, ValueError, TelegramApiError) as exc:
+        cfg = load_config()
+        ctx = _current_context(cfg)
+        channel = ChannelRouter(cfg).for_context(ctx)
+        return channel.send_message(text).to_dict()
+    except (PermissionError, FileNotFoundError, ValueError, ChannelError) as exc:
         return {"ok": False, "error": str(exc)}
 
 
@@ -59,17 +86,22 @@ def telegram_ask_otp(
     digits: int | None = 6,
     delete_user_message: bool = True,
 ) -> dict[str, Any]:
-    """Request an OTP code via Telegram and return only masked confirmation metadata."""
+    """Request an OTP code via the master's channel and return only masked confirmation metadata (master only)."""
     try:
-        service = TelegramService.from_vault(load_config())
-        result = service.ask_otp(
+        cfg = load_config()
+        ctx = _current_context(cfg)
+        require_master(ctx, "channel.ask_otp")
+        channel = ChannelRouter(cfg).for_system_otp()
+        result = channel.ask_otp(
             prompt=prompt,
             timeout_seconds=timeout_seconds,
             digits=digits,
             delete_user_message=delete_user_message,
         )
         return result.to_safe_dict()
-    except (FileNotFoundError, ValueError, TelegramApiError) as exc:
+    except PermissionDeniedError as exc:
+        return {"ok": False, "error": str(exc), "permission_denied": True}
+    except (PermissionError, FileNotFoundError, ValueError, ChannelError) as exc:
         return {"ok": False, "error": str(exc)}
 
 
@@ -80,27 +112,31 @@ def telegram_request_approval(
     approve_label: str = "✅ 승인",
     reject_label: str = "❌ 거절",
 ) -> dict[str, Any]:
-    """Send an approval summary with inline Approve/Reject buttons and wait for user decision."""
+    """Send an approval summary with Approve/Reject buttons to the caller's channel and wait for decision."""
     try:
-        service = TelegramService.from_vault(load_config())
-        result = service.request_approval(
+        cfg = load_config()
+        ctx = _current_context(cfg)
+        channel = ChannelRouter(cfg).for_context(ctx)
+        result = channel.request_approval(
             summary=summary,
             timeout_seconds=timeout_seconds,
             approve_label=approve_label,
             reject_label=reject_label,
         )
         return result.to_dict()
-    except (FileNotFoundError, ValueError, TelegramApiError) as exc:
+    except (PermissionError, FileNotFoundError, ValueError, ChannelError) as exc:
         return {"ok": False, "error": str(exc)}
 
 
 @mcp.tool()
 def daouoffice_session_status(check_live: bool = True) -> dict[str, Any]:
-    """Check whether a saved DaouOffice session exists and is currently authenticated."""
+    """Check whether the shared DaouOffice session exists and is currently authenticated."""
     try:
-        service = DaouOfficeAuthService(load_config())
+        cfg = load_config()
+        _current_context(cfg)
+        service = DaouOfficeAuthService(cfg)
         return service.check_session_status(check_live=check_live).to_dict()
-    except (FileNotFoundError, ValueError, DaouOfficeAuthError, RuntimeError) as exc:
+    except (PermissionError, FileNotFoundError, ValueError, DaouOfficeAuthError, RuntimeError) as exc:
         return {"ok": False, "error": str(exc)}
 
 
@@ -110,19 +146,24 @@ def daouoffice_login(
     otp_timeout_seconds: int = 120,
     headless: bool = True,
 ) -> dict[str, Any]:
-    """Ensure DaouOffice login using saved cookies or Vault credentials + Telegram OTP."""
+    """Ensure shared DaouOffice login using saved cookies or Vault credentials + master-routed OTP."""
     try:
-        service = DaouOfficeAuthService(load_config())
+        cfg = load_config()
+        ctx = _current_context(cfg)
+        service = DaouOfficeAuthService(cfg, context=ctx)
         result = service.login(
             force_relogin=force_relogin,
             otp_timeout_seconds=otp_timeout_seconds,
             headless=headless,
         )
         return result.to_dict()
+    except PermissionDeniedError as exc:
+        return {"ok": False, "error": str(exc), "permission_denied": True}
     except (
+        PermissionError,
         FileNotFoundError,
         ValueError,
-        TelegramApiError,
+        ChannelError,
         DaouOfficeAuthError,
         RuntimeError,
     ) as exc:
@@ -131,11 +172,15 @@ def daouoffice_login(
 
 @mcp.tool()
 def daouoffice_sync_catalog(collab_scan_pages: int = 3) -> dict[str, Any]:
-    """Sync DaouOffice DX-part categories, team members, and collaborator contacts to local cache."""
+    """Sync DaouOffice DX-part categories, team members, and collaborator contacts to local cache (master only)."""
     try:
-        service = DaouOfficeWorklogService(load_config())
+        cfg = load_config()
+        ctx = _current_context(cfg)
+        service = DaouOfficeWorklogService(cfg, context=ctx)
         return service.sync_catalog(collab_scan_pages=collab_scan_pages)
-    except (FileNotFoundError, ValueError, DaouOfficeWorklogError, RuntimeError) as exc:
+    except PermissionDeniedError as exc:
+        return {"ok": False, "error": str(exc), "permission_denied": True}
+    except (PermissionError, FileNotFoundError, ValueError, DaouOfficeWorklogError, RuntimeError) as exc:
         return {"ok": False, "error": str(exc)}
 
 
@@ -146,9 +191,11 @@ def daouoffice_get_catalog(
 ) -> dict[str, Any]:
     """Read cached DaouOffice worklog categories, DX-part members, or collaborator contacts."""
     try:
-        service = DaouOfficeWorklogService(load_config())
+        cfg = load_config()
+        ctx = _current_context(cfg)
+        service = DaouOfficeWorklogService(cfg, context=ctx)
         return service.get_catalog_info(section=section, query=query)
-    except (FileNotFoundError, ValueError, DaouOfficeWorklogError, RuntimeError) as exc:
+    except (PermissionError, FileNotFoundError, ValueError, DaouOfficeWorklogError, RuntimeError) as exc:
         return {"ok": False, "error": str(exc)}
 
 
@@ -163,7 +210,9 @@ def daouoffice_get_team_worklogs(
 ) -> dict[str, Any]:
     """Query and summarize DX-part team worklogs for today, week, month, or custom date range."""
     try:
-        service = DaouOfficeWorklogService(load_config())
+        cfg = load_config()
+        ctx = _current_context(cfg)
+        service = DaouOfficeWorklogService(cfg, context=ctx)
         return service.get_team_worklogs(
             period=period,
             reference_date=reference_date,
@@ -172,7 +221,7 @@ def daouoffice_get_team_worklogs(
             member_names=member_names,
             include_details=include_details,
         )
-    except (FileNotFoundError, ValueError, DaouOfficeWorklogError, RuntimeError) as exc:
+    except (PermissionError, FileNotFoundError, ValueError, DaouOfficeWorklogError, RuntimeError) as exc:
         return {"ok": False, "error": str(exc)}
 
 
@@ -181,11 +230,15 @@ def daouoffice_draft_worklog(
     items: list[dict[str, Any]],
     auto_plan_prefix: bool = True,
 ) -> dict[str, Any]:
-    """Validate and create a dry-run draft of one or more DaouOffice worklogs for approval."""
+    """Validate and create a dry-run draft of worklogs (non-master callers are locked to own assignee)."""
     try:
-        service = DaouOfficeWorklogService(load_config())
+        cfg = load_config()
+        ctx = _current_context(cfg)
+        service = DaouOfficeWorklogService(cfg, context=ctx)
         return service.draft_worklogs(items=items, auto_plan_prefix=auto_plan_prefix)
-    except (FileNotFoundError, ValueError, DaouOfficeWorklogError, RuntimeError) as exc:
+    except PermissionDeniedError as exc:
+        return {"ok": False, "error": str(exc), "permission_denied": True}
+    except (PermissionError, FileNotFoundError, ValueError, DaouOfficeWorklogError, RuntimeError) as exc:
         return {"ok": False, "error": str(exc)}
 
 
@@ -194,17 +247,22 @@ def daouoffice_submit_worklog(
     draft_id: str,
     approval_timeout_seconds: int = 300,
 ) -> dict[str, Any]:
-    """Send a pending worklog draft to Telegram for approval and submit to DaouOffice only if approved."""
+    """Send a pending worklog draft to the caller's channel for approval and submit to DaouOffice only if approved."""
     try:
-        service = DaouOfficeWorklogService(load_config())
+        cfg = load_config()
+        ctx = _current_context(cfg)
+        service = DaouOfficeWorklogService(cfg, context=ctx)
         return service.submit_worklog_draft(
             draft_id=draft_id,
             approval_timeout_seconds=approval_timeout_seconds,
         )
+    except PermissionDeniedError as exc:
+        return {"ok": False, "error": str(exc), "permission_denied": True}
     except (
+        PermissionError,
         FileNotFoundError,
         ValueError,
-        TelegramApiError,
+        ChannelError,
         DaouOfficeWorklogError,
         RuntimeError,
     ) as exc:
