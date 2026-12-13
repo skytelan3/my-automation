@@ -900,7 +900,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_daou_cat.add_argument(
         "--section",
-        choices=["summary", "categories", "team_members", "contacts", "departments"],
+        choices=["summary", "categories", "team_members", "contacts", "departments", "keywords"],
         default="summary",
         help="조회할 섹션",
     )

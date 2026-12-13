@@ -232,8 +232,11 @@ class AgyCliBackend:
             candidate = Path(local_app) / "agy" / "bin" / "agy.exe"
             if candidate.is_file():
                 return str(candidate)
+        gemini_candidate = Path.home() / ".gemini" / "bin" / "agy.exe"
+        if gemini_candidate.is_file():
+            return str(gemini_candidate)
         raise FileNotFoundError(
-            "agy CLI 실행 파일을 찾을 수 없습니다. PATH 또는 %LOCALAPPDATA%\\agy\\bin\\agy.exe를 확인해 주세요."
+            "agy CLI 실행 파일을 찾을 수 없습니다. PATH, %LOCALAPPDATA%\\agy\\bin\\agy.exe 또는 ~/.gemini/bin/agy.exe를 확인해 주세요."
         )
 
     def build_command(

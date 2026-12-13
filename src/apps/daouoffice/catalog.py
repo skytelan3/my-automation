@@ -91,6 +91,93 @@ def _is_active_option(display_text: str) -> bool:
     return True
 
 
+def _clean_option_label(raw: str | None) -> str:
+    cleaned = (raw or "").strip()
+    if not cleaned or cleaned == "선택안함":
+        return ""
+    return cleaned
+
+
+def _extract_doc_labels(
+    parsed_fields: dict[str, dict[str, Any]], vals: dict[str, Any]
+) -> tuple[str, str, str]:
+    """Decode category and 1st/2nd subcategory display labels from raw doc values."""
+    cat_code = vals.get(FIELD_CATEGORY)
+    if cat_code is None:
+        return "", "", ""
+    cat_key = str(cat_code).strip()
+    cat_opts = (parsed_fields.get(FIELD_CATEGORY) or {}).get("options") or {}
+    cat_label = _clean_option_label(cat_opts.get(cat_key))
+    if not cat_label:
+        return "", "", ""
+
+    sub_cids = CATEGORY_SUBFIELD_MAP.get(cat_key, [])
+    sub1_label = ""
+    sub2_label = ""
+    if len(sub_cids) >= 1:
+        sub1_val = vals.get(sub_cids[0])
+        if sub1_val is not None:
+            s1_opts = (parsed_fields.get(sub_cids[0]) or {}).get("options") or {}
+            sub1_label = _clean_option_label(s1_opts.get(str(sub1_val).strip()))
+    if len(sub_cids) >= 2:
+        sub2_val = vals.get(sub_cids[1])
+        if sub2_val is not None:
+            s2_opts = (parsed_fields.get(sub_cids[1]) or {}).get("options") or {}
+            sub2_label = _clean_option_label(s2_opts.get(str(sub2_val).strip()))
+    return cat_label, sub1_label, sub2_label
+
+
+def _record_keyword_count(
+    keyword_stats: dict[str, dict[str, int]],
+    cat_label: str,
+    sub1_label: str,
+    sub2_label: str,
+    keyword: str | None,
+) -> bool:
+    """Increment historical keyword frequency in exact 3-part bucket key."""
+    cat = _clean_option_label(cat_label)
+    sub1 = _clean_option_label(sub1_label)
+    sub2 = _clean_option_label(sub2_label)
+    kw = " ".join((keyword or "").split()).strip()
+    if not cat or not kw:
+        return False
+    key = f"{cat}|{sub1}|{sub2}"
+    bucket = keyword_stats.setdefault(key, {})
+    bucket[kw] = int(bucket.get(kw, 0)) + 1
+    return True
+
+
+def _record_dept_subcat_count(
+    dept_subcat_stats: dict[str, dict[str, int]],
+    dept_name: str | None,
+    sub1_label: str | None,
+) -> bool:
+    """Increment historical collab department -> 1st subcategory frequency."""
+    dept = (dept_name or "").strip()
+    sub1 = _clean_option_label(sub1_label)
+    if not dept or not sub1:
+        return False
+    bucket = dept_subcat_stats.setdefault(dept, {})
+    bucket[sub1] = int(bucket.get(sub1, 0)) + 1
+    return True
+
+
+def _copy_nested_stats(raw: Any) -> dict[str, dict[str, int]]:
+    out: dict[str, dict[str, int]] = {}
+    if not isinstance(raw, dict):
+        return out
+    for outer_k, inner in raw.items():
+        if not isinstance(outer_k, str) or not isinstance(inner, dict):
+            continue
+        cleaned_inner: dict[str, int] = {}
+        for inner_k, cnt in inner.items():
+            if isinstance(inner_k, str) and isinstance(cnt, (int, float)) and int(cnt) > 0:
+                cleaned_inner[inner_k] = int(cnt)
+        if cleaned_inner:
+            out[outer_k] = cleaned_inner
+    return out
+
+
 def build_catalog_from_api_payloads(
     applet_id: str,
     base_payload: dict[str, Any],
@@ -98,6 +185,7 @@ def build_catalog_from_api_payloads(
     session_payload: dict[str, Any],
     collab_docs: list[dict[str, Any]],
     existing_catalog: dict[str, Any] | None = None,
+    recent_docs: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Build or refresh a local worklog reference catalog from DaouOffice API responses."""
     base_data = base_payload.get("data") if isinstance(base_payload.get("data"), dict) else {}
@@ -176,18 +264,54 @@ def build_catalog_from_api_payloads(
             if isinstance(d, dict) and d.get("id"):
                 depts_by_id[str(d["id"])] = dict(d)
 
-    for doc in collab_docs:
+    docs_for_stats: list[dict[str, Any]] = []
+    seen_doc_ids: set[str] = set()
+    for doc in list(collab_docs or []) + list(recent_docs or []):
         if not isinstance(doc, dict):
             continue
+        raw_doc_id = doc.get("id")
+        if raw_doc_id is not None and str(raw_doc_id).strip():
+            doc_id = str(raw_doc_id).strip()
+            if doc_id in seen_doc_ids:
+                continue
+            seen_doc_ids.add(doc_id)
+        docs_for_stats.append(doc)
+
+    keyword_stats: dict[str, dict[str, int]] = {}
+    dept_subcat_stats: dict[str, dict[str, int]] = {}
+
+    for doc in docs_for_stats:
         vals = doc.get("values") if isinstance(doc.get("values"), dict) else doc
+        doc_depts: list[str] = []
         for raw_user in vals.get(FIELD_REQ_USERS) or []:
             cleaned_user = _clean_user_entry(raw_user)
             if cleaned_user:
                 contacts_by_id[cleaned_user["id"]] = cleaned_user
+                if cleaned_user.get("dept_name"):
+                    doc_depts.append(str(cleaned_user["dept_name"]))
+        explicit_depts: list[str] = []
         for raw_dept in vals.get(FIELD_REQ_DEPTS) or []:
             cleaned_dept = _clean_dept_entry(raw_dept)
             if cleaned_dept:
                 depts_by_id[cleaned_dept["id"]] = cleaned_dept
+                explicit_depts.append(cleaned_dept["name"])
+
+        cat_label, sub1_label, sub2_label = _extract_doc_labels(parsed_fields, vals)
+        if cat_label:
+            _record_keyword_count(
+                keyword_stats,
+                cat_label,
+                sub1_label,
+                sub2_label,
+                vals.get(FIELD_KEYWORD),
+            )
+            if cat_label == "유관 부서 협업 검증" and sub1_label:
+                for dept_name in explicit_depts or doc_depts:
+                    _record_dept_subcat_count(dept_subcat_stats, dept_name, sub1_label)
+
+    if not docs_for_stats and isinstance(existing_catalog, dict):
+        keyword_stats = _copy_nested_stats(existing_catalog.get("keyword_stats"))
+        dept_subcat_stats = _copy_nested_stats(existing_catalog.get("dept_subcat_stats"))
 
     contacts = sorted(
         contacts_by_id.values(),
@@ -208,7 +332,170 @@ def build_catalog_from_api_payloads(
         "category_subfield_map": CATEGORY_SUBFIELD_MAP,
         "contacts": contacts,
         "departments": departments,
+        "keyword_stats": keyword_stats,
+        "dept_subcat_stats": dept_subcat_stats,
     }
+
+
+def record_worklog_to_catalog(
+    catalog: dict[str, Any],
+    *,
+    category: str,
+    sub_category: str = "",
+    sub_category_2: str = "",
+    keyword: str | None = None,
+    req_depts: list[str] | None = None,
+) -> bool:
+    """Incrementally record an approved worklog's keyword and dept mapping into local catalog."""
+    changed = False
+    keyword_stats = catalog.setdefault("keyword_stats", {})
+    if isinstance(keyword_stats, dict) and keyword:
+        if _record_keyword_count(keyword_stats, category, sub_category, sub_category_2, keyword):
+            changed = True
+
+    dept_stats = catalog.setdefault("dept_subcat_stats", {})
+    if (
+        isinstance(dept_stats, dict)
+        and _clean_option_label(category) == "유관 부서 협업 검증"
+        and _clean_option_label(sub_category)
+        and req_depts
+    ):
+        for dept_name in req_depts:
+            if _record_dept_subcat_count(dept_stats, dept_name, sub_category):
+                changed = True
+    return changed
+
+
+_DEPT_COLLAB_KEYWORDS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("기술", ("기술지원", "신속대응", "장애대응", "솔루션", "itsm", "사업관리")),
+    ("개발", ("개발", "시각화팀", "큐브")),
+    ("영업", ("영업", "컨설팅", "경영관리")),
+)
+
+
+def infer_collab_sub_category(
+    catalog: dict[str, Any], dept_names: list[str]
+) -> tuple[str | None, str | None]:
+    """Infer '유관 부서 구분' from historical dept mappings or guideline dept patterns."""
+    cleaned_depts = [str(d).strip() for d in (dept_names or []) if str(d).strip()]
+    if not cleaned_depts:
+        return None, None
+
+    dept_stats = catalog.get("dept_subcat_stats") or {}
+    if isinstance(dept_stats, dict):
+        agg: dict[str, int] = {}
+        for dept in cleaned_depts:
+            bucket = dept_stats.get(dept)
+            if isinstance(bucket, dict):
+                for sub1, cnt in bucket.items():
+                    if isinstance(cnt, (int, float)) and int(cnt) > 0:
+                        agg[sub1] = agg.get(sub1, 0) + int(cnt)
+        if agg:
+            total = sum(agg.values())
+            top_sub1, top_cnt = sorted(agg.items(), key=lambda kv: (-kv[1], kv[0]))[0]
+            if total >= 2 and (top_cnt / total) >= 0.70:
+                return top_sub1, f"이력 DB 자동 유추 {round(top_cnt * 100 / total)}%"
+
+    matched_labels: set[str] = set()
+    for dept in cleaned_depts:
+        lowered = dept.lower()
+        dept_hit: str | None = None
+        for label, tokens in _DEPT_COLLAB_KEYWORDS:
+            if any(tok in lowered for tok in tokens):
+                dept_hit = label
+                break
+        if dept_hit is None:
+            return None, None
+        matched_labels.add(dept_hit)
+
+    if len(matched_labels) == 1:
+        return next(iter(matched_labels)), "요청부서 기준 자동 유추"
+    return None, None
+
+
+def infer_keyword(
+    catalog: dict[str, Any],
+    *,
+    category: str,
+    sub_category: str = "",
+    sub_category_2: str = "",
+    title: str = "",
+) -> tuple[str | None, str | None]:
+    """Infer worklog Keyword from historical DB (>=70% / title match) or standard rules."""
+    cat = _clean_option_label(category)
+    sub1 = _clean_option_label(sub_category)
+    sub2 = _clean_option_label(sub_category_2)
+    title_lower = (title or "").strip().lower()
+    if not cat:
+        return None, None
+
+    keyword_stats = catalog.get("keyword_stats") or {}
+    exact_counts: dict[str, int] = {}
+    fallback_counts: dict[str, int] = {}
+
+    if isinstance(keyword_stats, dict):
+        exact_key = f"{cat}|{sub1}|{sub2}"
+        raw_exact = keyword_stats.get(exact_key)
+        if isinstance(raw_exact, dict):
+            exact_counts = {
+                str(k): int(v)
+                for k, v in raw_exact.items()
+                if isinstance(k, str) and isinstance(v, (int, float)) and int(v) > 0
+            }
+        if exact_counts:
+            total = sum(exact_counts.values())
+            top_kw, top_cnt = sorted(exact_counts.items(), key=lambda kv: (-kv[1], kv[0]))[0]
+            if total >= 2 and (top_cnt / total) >= 0.70:
+                return top_kw, f"이력 DB 자동 유추 {round(top_cnt * 100 / total)}%"
+
+        if sub2:
+            prefix = f"{cat}|{sub1}|"
+            for k, raw_bucket in keyword_stats.items():
+                if isinstance(k, str) and k.startswith(prefix) and isinstance(raw_bucket, dict):
+                    for kw, cnt in raw_bucket.items():
+                        if isinstance(kw, str) and isinstance(cnt, (int, float)) and int(cnt) > 0:
+                            fallback_counts[kw] = fallback_counts.get(kw, 0) + int(cnt)
+            if fallback_counts:
+                total = sum(fallback_counts.values())
+                top_kw, top_cnt = sorted(fallback_counts.items(), key=lambda kv: (-kv[1], kv[0]))[0]
+                if total >= 2 and (top_cnt / total) >= 0.70:
+                    return top_kw, f"이력 DB 자동 유추 {round(top_cnt * 100 / total)}%"
+
+        search_pool = exact_counts or fallback_counts
+        if search_pool and title_lower:
+            title_matches = [
+                (kw, cnt)
+                for kw, cnt in search_pool.items()
+                if len(kw) >= 2 and kw.lower() in title_lower
+            ]
+            if title_matches:
+                best_kw, _ = max(title_matches, key=lambda kv: (len(kv[0]), kv[1]))
+                return best_kw, "이력 DB+제목 일치 자동 유추"
+
+    # Priority 2: Deterministic guideline rules
+    if cat == "유관 부서 협업 검증" and sub1 and sub2:
+        return f"{sub1} 지원 - {sub2}", "표준 규칙 자동 유추"
+    if cat in {
+        "연구 과제 검증 인프라 환경 관리",
+        "실증 환경 배포 및 안정성 검증",
+        "교육",
+        "통합 검증 업무",
+    } and sub1:
+        return sub1, "표준 규칙 자동 유추"
+    if cat == "내부 업무":
+        if sub1 == "일반 회의":
+            return "회의", "표준 규칙 자동 유추"
+        if sub1 == "업무 인수 인계":
+            return "업무 인수 인계", "표준 규칙 자동 유추"
+        if sub1 == "정기 보고서":
+            if "일간" in title_lower:
+                return "일간 보고", "표준 규칙 자동 유추"
+            if "주간" in title_lower:
+                return "주간 보고", "표준 규칙 자동 유추"
+            if "월간" in title_lower:
+                return "월간 보고", "표준 규칙 자동 유추"
+
+    return None, None
 
 
 def load_catalog(path: Path) -> dict[str, Any] | None:
@@ -300,7 +587,14 @@ def summarize_catalog(
     query: str | None = None,
 ) -> dict[str, Any]:
     """Return a structured summary or filtered section of the cached catalog."""
-    valid_sections = {"summary", "categories", "team_members", "contacts", "departments"}
+    valid_sections = {
+        "summary",
+        "categories",
+        "team_members",
+        "contacts",
+        "departments",
+        "keywords",
+    }
     if section not in valid_sections:
         raise ValueError(f"Unknown catalog section: {section!r}")
 
@@ -358,6 +652,69 @@ def summarize_catalog(
     if section == "departments":
         return {**base_meta, "departments_count": len(departments), "departments": departments}
 
+    keyword_stats = catalog.get("keyword_stats") or {}
+    dept_subcat_stats = catalog.get("dept_subcat_stats") or {}
+
+    if section == "keywords":
+        q_lower = (query or "").strip().lower()
+        keyword_buckets: list[dict[str, Any]] = []
+        if isinstance(keyword_stats, dict):
+            for bucket_key, raw_counts in keyword_stats.items():
+                if not isinstance(bucket_key, str) or not isinstance(raw_counts, dict):
+                    continue
+                valid_items = [
+                    (str(kw), int(cnt))
+                    for kw, cnt in raw_counts.items()
+                    if isinstance(kw, str) and isinstance(cnt, (int, float)) and int(cnt) > 0
+                ]
+                if not valid_items:
+                    continue
+                if q_lower and q_lower not in bucket_key.lower() and not any(
+                    q_lower in kw.lower() for kw, _ in valid_items
+                ):
+                    continue
+                valid_items.sort(key=lambda kv: (-kv[1], kv[0]))
+                total = sum(cnt for _, cnt in valid_items)
+                keyword_buckets.append(
+                    {
+                        "key": bucket_key,
+                        "total": total,
+                        "top_keywords": [
+                            {
+                                "keyword": kw,
+                                "count": cnt,
+                                "share_pct": round(cnt * 100 / total, 1),
+                            }
+                            for kw, cnt in valid_items[:10]
+                        ],
+                    }
+                )
+        keyword_buckets.sort(key=lambda b: (-b["total"], b["key"]))
+
+        filtered_dept_stats: dict[str, dict[str, int]] = {}
+        if isinstance(dept_subcat_stats, dict):
+            for dept_name, raw_sub in dept_subcat_stats.items():
+                if not isinstance(dept_name, str) or not isinstance(raw_sub, dict):
+                    continue
+                if q_lower and q_lower not in dept_name.lower() and not any(
+                    q_lower in str(sk).lower() for sk in raw_sub.keys()
+                ):
+                    continue
+                cleaned_sub = {
+                    str(sk): int(sv)
+                    for sk, sv in raw_sub.items()
+                    if isinstance(sv, (int, float)) and int(sv) > 0
+                }
+                if cleaned_sub:
+                    filtered_dept_stats[dept_name] = cleaned_sub
+
+        return {
+            **base_meta,
+            "buckets_count": len(keyword_buckets),
+            "keyword_buckets": keyword_buckets,
+            "dept_subcat_stats": filtered_dept_stats,
+        }
+
     return {
         **base_meta,
         "counts": {
@@ -367,6 +724,8 @@ def summarize_catalog(
             "fields": len(fields),
             "contacts": len(catalog.get("contacts") or []),
             "departments": len(catalog.get("departments") or []),
+            "keyword_buckets": len(keyword_stats) if isinstance(keyword_stats, dict) else 0,
+            "dept_mappings": len(dept_subcat_stats) if isinstance(dept_subcat_stats, dict) else 0,
         },
         "dx_members": [m.get("full_name") for m in team_members if m.get("is_dx_member")],
         "categories": [

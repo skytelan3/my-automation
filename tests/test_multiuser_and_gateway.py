@@ -1114,3 +1114,19 @@ def test_agent_profiles_routing_override_and_gateway_isolation(tmp_path: Path) -
         assert gw.get_conversation_id("master", "slack", profile_name="report") == "conv-report"
     finally:
         gw.stop_worker(wait=True)
+
+
+def test_agy_cli_backend_resolves_gemini_bin_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake_home = tmp_path / "home"
+    agy_exe = fake_home / ".gemini" / "bin" / "agy.exe"
+    agy_exe.parent.mkdir(parents=True, exist_ok=True)
+    agy_exe.write_bytes(b"stub")
+
+    monkeypatch.setattr("src.core.gateway.shutil.which", lambda _name: None)
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "empty_local"))
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: fake_home))
+
+    backend = AgyCliBackend(tmp_path)
+    assert backend._resolve_executable() == str(agy_exe)

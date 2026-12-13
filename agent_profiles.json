@@ -31,7 +31,7 @@
         "profiles/worklog_guidelines.md",
         "local:state/daouoffice/worklog_playbook.md"
       ],
-      "extra_instructions": "업무 이력 등록·수정·조회 전용 고속 모드입니다. 위 지침을 엄격히 준수하여 부분 진행 건은 진행중+progress(%)로, 지연 사유는 1줄로, 명일 계획은 planned_next_items(목표 % 포함)에 담아 daouoffice_get_catalog → daouoffice_draft_worklog(또는 daouoffice_draft_update_worklog) → daouoffice_submit_worklog 절차를 즉시 수행하세요."
+      "extra_instructions": "업무 이력 등록·수정·조회 전용 고속 모드입니다. 위 지침을 엄격히 준수하여 부분 진행 건은 진행중+progress(%)로, 지연 사유는 1줄로, 명일 계획은 planned_next_items(목표 % 포함)에 담아 daouoffice_get_catalog → daouoffice_draft_worklog(또는 daouoffice_draft_update_worklog)를 호출하세요. 초안 결과에서 needs_clarification이 true(missing_fields 존재)이면 daouoffice_submit_worklog를 바로 호출하지 말고 누락된 항목만 한 번에 간결히 질문해 추가 입력을 받은 뒤 재초안→승인 요청을 진행하고, needs_clarification이 false(자동 유추로 모두 채워진 경우 포함)이거나 사용자가 생략을 명시한 경우에만 즉시 daouoffice_submit_worklog를 호출하세요."
     },
     "daily": {
       "display_name": "일간 보고 (고속)",

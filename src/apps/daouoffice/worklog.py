@@ -41,7 +41,10 @@ from src.apps.daouoffice.catalog import (
     FIELD_WORK_TYPE,
     build_catalog_from_api_payloads,
     decode_field_value,
+    infer_collab_sub_category,
+    infer_keyword,
     load_catalog,
+    record_worklog_to_catalog,
     resolve_members,
     resolve_option,
     resolve_single_contact,
@@ -61,6 +64,9 @@ KST = timezone(timedelta(hours=9))
 DRAFTS_FILENAME = "worklog_drafts.json"
 ALL_SUBCATEGORY_CIDS = tuple(
     cid for cids in CATEGORY_SUBFIELD_MAP.values() for cid in cids
+)
+_STANDALONE_INTEGRATION_SUB1 = frozenset(
+    {"성능 검증", "시험 자동화 연구", "TC 설계·구성", "연구 노트 작성", "검증 방법론 연구"}
 )
 logger = logging.getLogger(__name__)
 
@@ -356,12 +362,19 @@ class DaouOfficeWorklogService:
         origin = extract_origin(self.cfg.daouoffice_login_url)
         return _DaouOfficeApiClient(origin, self.storage_state_path)
 
-    def sync_catalog(self, collab_scan_pages: int = 3) -> dict[str, Any]:
-        """Fetch Works schema, DX-part members, and collaborator contacts into local cache."""
+    def sync_catalog(
+        self,
+        collab_scan_pages: int = 3,
+        recent_scan_pages: int | None = None,
+    ) -> dict[str, Any]:
+        """Fetch Works schema, DX-part members, collaborator contacts, and keyword DB into local cache."""
         if self.context is not None:
             require_master(self.context, "daouoffice.sync_catalog")
         if not (0 <= collab_scan_pages <= 20):
             raise ValueError("collab_scan_pages must be between 0 and 20.")
+        effective_recent = collab_scan_pages if recent_scan_pages is None else recent_scan_pages
+        if not (0 <= effective_recent <= 20):
+            raise ValueError("recent_scan_pages must be between 0 and 20.")
 
         client = self._get_client()
         existing = load_catalog(self.catalog_path)
@@ -397,6 +410,26 @@ class DaouOfficeWorklogService:
             if page_meta.get("lastPage") is True:
                 break
 
+        recent_docs: list[dict[str, Any]] = []
+        for page_num in range(effective_recent):
+            docs_payload = client.get_json(
+                f"/gw/api/works/applets/{self.applet_id}/docs",
+                params={
+                    "page": page_num,
+                    "offset": 100,
+                    "property": FIELD_WORK_DATE,
+                    "direction": "desc",
+                    "ac": "true",
+                },
+            )
+            batch = docs_payload.get("data") or []
+            if not batch:
+                break
+            recent_docs.extend(batch)
+            page_meta = docs_payload.get("page") or {}
+            if page_meta.get("lastPage") is True:
+                break
+
         catalog = build_catalog_from_api_payloads(
             applet_id=self.applet_id,
             base_payload=base_payload,
@@ -404,6 +437,7 @@ class DaouOfficeWorklogService:
             session_payload=session_payload,
             collab_docs=collab_docs,
             existing_catalog=existing,
+            recent_docs=recent_docs,
         )
         save_catalog(self.catalog_path, catalog)
         return {
@@ -887,11 +921,13 @@ class DaouOfficeWorklogService:
         raw_item: dict[str, Any],
         idx: int,
         auto_plan_prefix: bool,
-    ) -> tuple[dict[str, Any], dict[str, Any], list[str]]:
+    ) -> tuple[dict[str, Any], dict[str, Any], list[str], list[dict[str, Any]], list[str]]:
         if not isinstance(raw_item, dict):
             raise ValueError(f"항목 #{idx + 1}은 객체(dict)여야 합니다.")
 
         warnings: list[str] = []
+        missing_fields: list[dict[str, Any]] = []
+        auto_inferred: list[str] = []
         raw_title = str(raw_item.get("title") or "").strip()
         content = str(raw_item.get("content") or "").strip()
         if not raw_title:
@@ -939,61 +975,10 @@ class DaouOfficeWorklogService:
                 raise ValueError(f"항목 #{idx + 1}의 'progress' 값이 올바르지 않습니다.") from exc
             if not (0 <= progress <= 100):
                 raise ValueError(f"항목 #{idx + 1}의 'progress'는 0~100 사이여야 합니다.")
-        elif status_label == "진행중":
-            warnings.append(f"항목 #{idx + 1}({raw_title}): 상태가 '진행중'이지만 진행률(%)이 비어 있습니다.")
 
         work_type_code, work_type_label = resolve_option(
             catalog, FIELD_WORK_TYPE, raw_item.get("work_type") or "사내근무"
         )
-
-        sub_cids = CATEGORY_SUBFIELD_MAP.get(cat_code, [])
-        sub_values: dict[str, Any] = {cid: None for cid in ALL_SUBCATEGORY_CIDS}
-        sub_labels: list[dict[str, str]] = []
-        fields_meta = catalog.get("fields") or {}
-
-        if sub_cids:
-            primary_cid = sub_cids[0]
-            primary_meta = fields_meta.get(primary_cid) or {}
-            sub_input = raw_item.get("sub_category")
-            if sub_input is not None and str(sub_input).strip() != "":
-                s_code, s_label = resolve_option(catalog, primary_cid, sub_input)
-                sub_values[primary_cid] = s_code
-                sub_labels.append({"field": primary_meta.get("label") or primary_cid, "label": s_label})
-            elif primary_meta.get("required"):
-                allowed = ", ".join(o["label"] for o in (primary_meta.get("active_options") or []))
-                raise ValueError(
-                    f"항목 #{idx + 1}({cat_label})은 하위 구분('{primary_meta.get('label')}')이 필수입니다. "
-                    f"선택 가능: [{allowed}]"
-                )
-
-        if len(sub_cids) > 1 and raw_item.get("sub_category_2") not in (None, ""):
-            sec_cid = sub_cids[1]
-            sec_meta = fields_meta.get(sec_cid) or {}
-            s2_code, s2_label = resolve_option(catalog, sec_cid, raw_item["sub_category_2"])
-            sub_values[sec_cid] = s2_code
-            sub_labels.append({"field": sec_meta.get("label") or sec_cid, "label": s2_label})
-
-        assignee_names = raw_item.get("assignees")
-        if self.context is not None and not self.context.is_master:
-            self_member = self._resolve_self_member_for_user(catalog, self.context)
-            if assignee_names:
-                requested_members = resolve_members(catalog, list(assignee_names))
-                self_id = str(self_member.get("id") or "")
-                for req_m in requested_members:
-                    if str(req_m.get("id") or "") != self_id:
-                        raise PermissionDeniedError(
-                            "일반 사용자는 본인 명의의 업무 이력만 등록할 수 있습니다. "
-                            f"(요청된 수행자: {req_m.get('full_name') or req_m.get('name')})"
-                        )
-            matched_assignees = [self_member]
-        elif assignee_names:
-            matched_assignees = resolve_members(catalog, list(assignee_names))
-        else:
-            me = catalog.get("me")
-            if not isinstance(me, dict) or not me.get("id"):
-                raise ValueError("로컬 캐시에 내 사용자 정보(me)가 없습니다. daouoffice-sync-catalog를 실행해 주세요.")
-            matched_assignees = [me]
-        assignees_payload = [to_works_user_payload(u) for u in matched_assignees]
 
         req_users_entries: list[dict[str, Any]] = []
         for req_name in raw_item.get("requester_names") or []:
@@ -1020,9 +1005,80 @@ class DaouOfficeWorklogService:
                         {"id": str(did), "name": dname},
                     )
                     req_depts_entries.append(matched_dept)
+            if req_depts_entries:
+                auto_inferred.append(
+                    f"항목 #{idx + 1}: 요청부서 {', '.join(d['name'] for d in req_depts_entries)} 자동 보완 (요청자 기준)"
+                )
 
-        if cat_label == "유관 부서 협업 검증" and not req_users_entries:
-            warnings.append(f"항목 #{idx + 1}({raw_title}): 유관 부서 협업 업무이지만 담당자(요청자)가 비어 있습니다.")
+        sub_cids = CATEGORY_SUBFIELD_MAP.get(cat_code, [])
+        sub_values: dict[str, Any] = {cid: None for cid in ALL_SUBCATEGORY_CIDS}
+        sub_labels: list[dict[str, str]] = []
+        sub1_label = ""
+        sub2_label = ""
+        fields_meta = catalog.get("fields") or {}
+
+        if sub_cids:
+            primary_cid = sub_cids[0]
+            primary_meta = fields_meta.get(primary_cid) or {}
+            sub_input = raw_item.get("sub_category")
+            if (sub_input is None or str(sub_input).strip() == "") and cat_label == "유관 부서 협업 검증" and req_depts_entries:
+                inferred_sub1, sub1_reason = infer_collab_sub_category(
+                    catalog, [str(d.get("name") or "") for d in req_depts_entries]
+                )
+                if inferred_sub1:
+                    sub_input = inferred_sub1
+                    auto_inferred.append(
+                        f"항목 #{idx + 1}: 1차 구분 '{inferred_sub1}' ({sub1_reason})"
+                    )
+            if sub_input is not None and str(sub_input).strip() != "":
+                s_code, s_label = resolve_option(catalog, primary_cid, sub_input)
+                sub_values[primary_cid] = s_code
+                sub1_label = s_label
+                sub_labels.append({"field": primary_meta.get("label") or primary_cid, "label": s_label})
+            elif primary_meta.get("required"):
+                allowed = ", ".join(o["label"] for o in (primary_meta.get("active_options") or []))
+                raise ValueError(
+                    f"항목 #{idx + 1}({cat_label})은 하위 구분('{primary_meta.get('label')}')이 필수입니다. "
+                    f"선택 가능: [{allowed}]"
+                )
+
+        sec_meta: dict[str, Any] = {}
+        sec_opts: list[str] = []
+        if len(sub_cids) > 1:
+            sec_cid = sub_cids[1]
+            sec_meta = fields_meta.get(sec_cid) or {}
+            sec_opts = [
+                str(o["label"])
+                for o in (sec_meta.get("active_options") or [])
+                if isinstance(o, dict) and o.get("label")
+            ]
+            if raw_item.get("sub_category_2") not in (None, ""):
+                s2_code, s2_label = resolve_option(catalog, sec_cid, raw_item["sub_category_2"])
+                sub_values[sec_cid] = s2_code
+                sub2_label = s2_label
+                sub_labels.append({"field": sec_meta.get("label") or sec_cid, "label": s2_label})
+
+        assignee_names = raw_item.get("assignees")
+        if self.context is not None and not self.context.is_master:
+            self_member = self._resolve_self_member_for_user(catalog, self.context)
+            if assignee_names:
+                requested_members = resolve_members(catalog, list(assignee_names))
+                self_id = str(self_member.get("id") or "")
+                for req_m in requested_members:
+                    if str(req_m.get("id") or "") != self_id:
+                        raise PermissionDeniedError(
+                            "일반 사용자는 본인 명의의 업무 이력만 등록할 수 있습니다. "
+                            f"(요청된 수행자: {req_m.get('full_name') or req_m.get('name')})"
+                        )
+            matched_assignees = [self_member]
+        elif assignee_names:
+            matched_assignees = resolve_members(catalog, list(assignee_names))
+        else:
+            me = catalog.get("me")
+            if not isinstance(me, dict) or not me.get("id"):
+                raise ValueError("로컬 캐시에 내 사용자 정보(me)가 없습니다. daouoffice-sync-catalog를 실행해 주세요.")
+            matched_assignees = [me]
+        assignees_payload = [to_works_user_payload(u) for u in matched_assignees]
 
         plan_titles: list[str] = []
         plan_details: list[str] = []
@@ -1061,6 +1117,112 @@ class DaouOfficeWorklogService:
             final_title = f"[계획] {final_title}"
 
         keyword = str(raw_item.get("keyword") or "").strip() or None
+        if keyword is None:
+            inferred_kw, kw_reason = infer_keyword(
+                catalog,
+                category=cat_label,
+                sub_category=sub1_label,
+                sub_category_2=sub2_label,
+                title=raw_title,
+            )
+            if inferred_kw:
+                keyword = inferred_kw
+                auto_inferred.append(
+                    f"항목 #{idx + 1}: Keyword '{inferred_kw}' ({kw_reason})"
+                )
+            else:
+                msg = f"항목 #{idx + 1}({raw_title}): Keyword를 자동 유추할 수 없습니다."
+                warnings.append(msg)
+                missing_fields.append(
+                    {
+                        "item_index": idx + 1,
+                        "title": final_title,
+                        "field": "keyword",
+                        "label": "Keyword",
+                        "reason": "이력 DB 또는 표준 규칙으로 Keyword를 확정할 수 없습니다.",
+                    }
+                )
+
+        if hours is None and status_label != "계획":
+            warnings.append(f"항목 #{idx + 1}({raw_title}): 소요 시간(H)이 비어 있습니다.")
+            missing_fields.append(
+                {
+                    "item_index": idx + 1,
+                    "title": final_title,
+                    "field": "hours",
+                    "label": "소요 시간(H)",
+                    "reason": "소요 시간(시간 단위, 예: 1.5)이 입력되지 않았습니다.",
+                }
+            )
+
+        if progress is None and status_label == "진행중":
+            warnings.append(f"항목 #{idx + 1}({raw_title}): 상태가 '진행중'이지만 진행률(%)이 비어 있습니다.")
+            missing_fields.append(
+                {
+                    "item_index": idx + 1,
+                    "title": final_title,
+                    "field": "progress",
+                    "label": "진행률(%)",
+                    "reason": "상태가 '진행중'이지만 현재 진행률(%)이 비어 있습니다.",
+                }
+            )
+
+        if cat_label == "유관 부서 협업 검증":
+            if not req_users_entries:
+                warnings.append(f"항목 #{idx + 1}({raw_title}): 유관 부서 협업 업무이지만 담당자(요청자)가 비어 있습니다.")
+                missing_fields.append(
+                    {
+                        "item_index": idx + 1,
+                        "title": final_title,
+                        "field": "requester_names",
+                        "label": "요청 담당자",
+                        "reason": "유관 부서 협업 업무의 요청 담당자 이름이 비어 있습니다.",
+                    }
+                )
+            if not req_depts_entries:
+                warnings.append(f"항목 #{idx + 1}({raw_title}): 유관 부서 협업 업무이지만 요청부서가 비어 있습니다.")
+                missing_fields.append(
+                    {
+                        "item_index": idx + 1,
+                        "title": final_title,
+                        "field": "requester_depts",
+                        "label": "요청 부서",
+                        "reason": "유관 부서 협업 업무의 요청 부서가 비어 있습니다.",
+                    }
+                )
+            if not sub2_label and len(sub_cids) > 1:
+                sec_lbl = sec_meta.get("label") or "유관 부서 업무 구분"
+                warnings.append(f"항목 #{idx + 1}({raw_title}): '{sec_lbl}'(2차 구분)이 비어 있습니다.")
+                missing_fields.append(
+                    {
+                        "item_index": idx + 1,
+                        "title": final_title,
+                        "field": "sub_category_2",
+                        "label": sec_lbl,
+                        "reason": f"유관 부서 협업의 '{sec_lbl}'을 선택해 주세요.",
+                        "options": sec_opts,
+                    }
+                )
+        elif (
+            cat_label == "통합 검증 업무"
+            and sub1_label
+            and sub1_label not in _STANDALONE_INTEGRATION_SUB1
+            and not sub2_label
+            and len(sub_cids) > 1
+        ):
+            sec_lbl = sec_meta.get("label") or "통합 검증 하위 업무 구분"
+            warnings.append(f"항목 #{idx + 1}({raw_title}): '{sec_lbl}'(2차 구분)이 비어 있습니다.")
+            missing_fields.append(
+                {
+                    "item_index": idx + 1,
+                    "title": final_title,
+                    "field": "sub_category_2",
+                    "label": sec_lbl,
+                    "reason": f"'{sub1_label}'의 '{sec_lbl}'을 선택해 주세요.",
+                    "options": sec_opts,
+                }
+            )
+
         req_note = str(raw_item.get("req_note") or "").strip() or None
         remaining = str(raw_item.get("remaining") or "").strip() or None
 
@@ -1118,7 +1280,7 @@ class DaouOfficeWorklogService:
             "remaining": remaining,
             "planned_next_items": planned_summary,
         }
-        return payload, summary, warnings
+        return payload, summary, warnings, missing_fields, auto_inferred
 
     @staticmethod
     def _format_planned_items_lines(planned: list[dict[str, Any]] | None) -> list[str]:
@@ -1227,20 +1389,25 @@ class DaouOfficeWorklogService:
         payloads: list[dict[str, Any]] = []
         summaries: list[dict[str, Any]] = []
         warnings: list[str] = []
+        missing_fields: list[dict[str, Any]] = []
+        auto_inferred: list[str] = []
 
         for idx, raw_item in enumerate(items):
-            payload, summary, item_warnings = self._build_single_draft_item(
+            payload, summary, item_warnings, item_missing, item_inferred = self._build_single_draft_item(
                 catalog, raw_item, idx, auto_plan_prefix=auto_plan_prefix
             )
             payloads.append(payload)
             summaries.append(summary)
             warnings.extend(item_warnings)
+            missing_fields.extend(item_missing)
+            auto_inferred.extend(item_inferred)
 
         total_hours = round(sum(float(s.get("hours") or 0.0) for s in summaries), 2)
         draft_id = f"wl-{uuid.uuid4().hex[:8]}"
         telegram_preview = self._format_telegram_preview(
             draft_id, summaries, total_hours, warnings=warnings
         )
+        needs_clarification = bool(missing_fields)
 
         drafts = self._load_drafts()
         drafts[draft_id] = {
@@ -1251,6 +1418,9 @@ class DaouOfficeWorklogService:
             "item_count": len(summaries),
             "total_hours": total_hours,
             "warnings": warnings,
+            "needs_clarification": needs_clarification,
+            "missing_fields": missing_fields,
+            "auto_inferred": auto_inferred,
             "telegram_preview": telegram_preview,
             "summaries": summaries,
             "payloads": payloads,
@@ -1267,6 +1437,9 @@ class DaouOfficeWorklogService:
             "total_hours": total_hours,
             "items": summaries,
             "warnings": warnings,
+            "needs_clarification": needs_clarification,
+            "missing_fields": missing_fields,
+            "auto_inferred": auto_inferred,
             "telegram_preview": telegram_preview,
         }
 
@@ -1881,6 +2054,32 @@ class DaouOfficeWorklogService:
                     )
                     if shared_res is not None:
                         daily_share_info = shared_res
+
+            # Best-effort incremental learning into local keyword/dept DB
+            try:
+                cached_catalog = load_catalog(self.catalog_path)
+                if isinstance(cached_catalog, dict):
+                    catalog_changed = False
+                    for idx, _created in enumerate(created_docs):
+                        if idx >= len(summaries_list):
+                            break
+                        s = summaries_list[idx]
+                        subs = s.get("sub_categories") or []
+                        sub1 = str(subs[0].get("label") or "") if len(subs) >= 1 and isinstance(subs[0], dict) else ""
+                        sub2 = str(subs[1].get("label") or "") if len(subs) >= 2 and isinstance(subs[1], dict) else ""
+                        if record_worklog_to_catalog(
+                            cached_catalog,
+                            category=str(s.get("category") or ""),
+                            sub_category=sub1,
+                            sub_category_2=sub2,
+                            keyword=s.get("keyword"),
+                            req_depts=list(s.get("req_depts") or []),
+                        ):
+                            catalog_changed = True
+                    if catalog_changed:
+                        save_catalog(self.catalog_path, cached_catalog)
+            except Exception as exc:
+                logger.debug("Best-effort catalog learning skipped: %s", exc)
 
             try:
                 msg = f"✅ 다우오피스 업무 이력 {len(created_docs)}건 등록 완료 ({draft_id})"

@@ -35,7 +35,7 @@
    - 하단 `명일 업무 진행 계획` 표(`planned_next_items`)에는 **작성자 본인 담당 예정 업무만** 기입합니다.
 4. **승인 없는 직접 저장 금지**:
    - 반드시 `daouoffice_draft_worklog` 또는 `daouoffice_draft_update_worklog`로 초안을 생성하고 `daouoffice_submit_worklog(draft_id)`를 호출해 **요청자의 현재 채널에서 `[✅ 승인]`**을 받은 뒤에만 등록·수정하세요.
-   - `진행중` 상태인데 진행률(`%`)이 비어 있거나 하위 구분이 모호하면 초안 단계의 주의사항(`warnings`)과 함께 사용자에게 알려주세요.
+   - `daouoffice_draft_worklog`는 요청자→부서/유관부서 구분, 이력 DB/표준 규칙 기반 `Keyword` 등 고신뢰 항목을 자동 유추(`auto_inferred`)해 채우며, 자동 유추가 어려운 모호한 누락(`needs_clarification: true`, `missing_fields` 존재 — 소요시간·요청부서/요청자·2차 구분·`진행중` 진행률 등)이 있으면 `daouoffice_submit_worklog` 호출 전에 누락 항목만 한 번에 되물어 추가 입력을 받은 뒤 승인 요청을 진행하세요(사용자가 생략을 명시한 경우 제외).
 
 ## 4. 요청 및 토큰 사용 이력 조회
 - 게이트웨이의 모든 명령과 AI 요청은 로컬 SQLite DB(`request_history.db`)에 실측 토큰(또는 추정치)과 함께 저장됩니다.

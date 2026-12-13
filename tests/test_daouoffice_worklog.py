@@ -25,6 +25,7 @@ from src.apps.daouoffice.catalog import (
     FIELD_WORK_DATE,
     FIELD_WORK_TYPE,
     build_catalog_from_api_payloads,
+    load_catalog,
     resolve_members,
     save_catalog,
     search_contacts,
@@ -381,6 +382,10 @@ def test_sync_and_query_team_worklogs_with_pagination_and_details(tmp_path: Path
                 "data": _sample_collab_docs(),
                 "page": {"lastPage": True},
             },
+            (f"/gw/api/works/applets/{applet_id}/docs", "page=0|q=None"): {
+                "data": [doc_1, doc_2],
+                "page": {"lastPage": True},
+            },
             (f"/gw/api/works/applets/{applet_id}/docs", f"page=0|q={expected_q}"): {
                 "data": [doc_1],
                 "page": {"lastPage": False},
@@ -417,7 +422,14 @@ def test_sync_and_query_team_worklogs_with_pagination_and_details(tmp_path: Path
     assert sync_res["ok"] is True
     assert sync_res["counts"]["dx_members"] == 2
     assert sync_res["counts"]["contacts"] == 1
+    assert sync_res["counts"]["keyword_buckets"] >= 1
     assert svc.catalog_path.is_file()
+    kw_info = svc.get_catalog_info(section="keywords", auto_sync=False)
+    assert kw_info["ok"] is True
+    assert any(
+        any(tk["keyword"] == "일간 업무 보고" for tk in b["top_keywords"])
+        for b in kw_info["keyword_buckets"]
+    )
 
     res = svc.get_team_worklogs(period="today", reference_date="2026-12-11")
     assert res["ok"] is True
@@ -1020,3 +1032,231 @@ def test_full_multiline_create_and_update_previews_no_truncation(tmp_path: Path)
     assert "1) 내부 업무 — 기존 계획" in upd_preview
     assert "1) 내부 업무 — 신규 보완 계획 (예상: 1.5H, 목표: 진행중)" in upd_preview
     assert "(이하 생략)" not in upd_preview
+
+
+def test_keyword_db_inference_and_ambiguous_missing_field_clarification(
+    tmp_path: Path,
+) -> None:
+    cfg = _make_cfg(tmp_path)
+    api = _FakeApiClient()
+    tg = _FakeApprovalTelegram(
+        ApprovalResult(ok=True, approved=True, decision="approved", request_id="kw-1")
+    )
+    svc = DaouOfficeWorklogService(cfg, api_client=api, telegram=tg)
+
+    # Seed recent_docs for keyword_stats & dept_subcat_stats learning:
+    # - 통합 검증 업무 > 베타 통합 검증(OS) > 정규 TC 검증: "OS 베타 검증" appears 3/4 (75% >= 70%)
+    # - 내부 업무 > 정기 보고서: split 2x "일간 보고", 2x "주간 보고" (50/50 -> requires title match)
+    # - 유관 부서 협업 검증 > 기술 (신속대응파트) appears twice
+    recent_docs = [
+        {
+            "id": "r1",
+            "values": {
+                FIELD_CATEGORY: 0,
+                "_t6fdejqc0": 3,
+                "_4imcyd3az": 0,
+                FIELD_KEYWORD: "OS 베타 검증",
+            },
+        },
+        {
+            "id": "r2",
+            "values": {
+                FIELD_CATEGORY: 0,
+                "_t6fdejqc0": 3,
+                "_4imcyd3az": 0,
+                FIELD_KEYWORD: "OS 베타 검증",
+            },
+        },
+        {
+            "id": "r3",
+            "values": {
+                FIELD_CATEGORY: 0,
+                "_t6fdejqc0": 3,
+                "_4imcyd3az": 0,
+                FIELD_KEYWORD: "OS 베타 검증",
+            },
+        },
+        {
+            "id": "r4",
+            "values": {
+                FIELD_CATEGORY: 0,
+                "_t6fdejqc0": 3,
+                "_4imcyd3az": 0,
+                FIELD_KEYWORD: "기타 검증",
+            },
+        },
+        {
+            "id": "r5",
+            "values": {
+                FIELD_CATEGORY: 5,
+                "_pw15689j9": 2,
+                FIELD_KEYWORD: "일간 보고",
+            },
+        },
+        {
+            "id": "r6",
+            "values": {
+                FIELD_CATEGORY: 5,
+                "_pw15689j9": 2,
+                FIELD_KEYWORD: "일간 보고",
+            },
+        },
+        {
+            "id": "r7",
+            "values": {
+                FIELD_CATEGORY: 5,
+                "_pw15689j9": 2,
+                FIELD_KEYWORD: "주간 보고",
+            },
+        },
+        {
+            "id": "r8",
+            "values": {
+                FIELD_CATEGORY: 5,
+                "_pw15689j9": 2,
+                FIELD_KEYWORD: "주간 보고",
+            },
+        },
+        {
+            "id": "r9",
+            "values": {
+                FIELD_CATEGORY: 1,
+                "_je5xz6khy": 1,
+                "_ujjx41uab": 1,
+                FIELD_KEYWORD: "기술 지원 - 일감 이관",
+                FIELD_REQ_DEPTS: [{"id": "200", "name": "신속대응파트", "code": "W05"}],
+            },
+        },
+        {
+            "id": "r10",
+            "values": {
+                FIELD_CATEGORY: 1,
+                "_je5xz6khy": 1,
+                "_ujjx41uab": 1,
+                FIELD_KEYWORD: "기술 지원 - 일감 이관",
+                FIELD_REQ_DEPTS: [{"id": "200", "name": "신속대응파트", "code": "W05"}],
+            },
+        },
+    ]
+    fields_payload = _sample_fields()
+    for fld in fields_payload["data"]:
+        if fld["cid"] == "_t6fdejqc0":
+            fld["options"].append({"value": 5, "displayText": "성능 검증"})
+    catalog = build_catalog_from_api_payloads(
+        applet_id=svc.applet_id,
+        base_payload=_sample_base(),
+        fields_payload=fields_payload,
+        session_payload=_sample_session(),
+        collab_docs=_sample_collab_docs(),
+        recent_docs=recent_docs,
+    )
+    save_catalog(svc.catalog_path, catalog)
+
+    # 1) High-confidence auto-inference skips unnecessary questions:
+    # - Collab item omits requester_depts, sub_category, and keyword -> all inferred cleanly!
+    # - Integration item omits keyword -> DB 75% picks "OS 베타 검증"!
+    # - Regular report with "주간" in title disambiguates split DB -> "주간 보고"!
+    # - Standalone 성능 검증 omits sub_category_2 and keyword -> NOT flagged missing!
+    inferred_draft = svc.draft_worklogs(
+        [
+            {
+                "title": "패치 일감 전달",
+                "category": "유관 부서 협업 검증",
+                "sub_category_2": "일감 이관",
+                "requester_names": ["박담당"],
+                "hours": 1.0,
+                "content": "패치 일감 이관 완료",
+            },
+            {
+                "title": "OS 통합 검증 수행",
+                "category": "통합 검증 업무",
+                "sub_category": "베타 통합 검증(OS)",
+                "sub_category_2": "검증 계획 업무",
+                "hours": 2.0,
+                "content": "정규 TC 계획 수행",
+            },
+            {
+                "title": "DX파트 주간 업무 취합",
+                "category": "내부 업무",
+                "sub_category": "정기 보고서",
+                "hours": 0.5,
+                "content": "주간 업무 취합 완료",
+            },
+            {
+                "title": "단독 성능 측정",
+                "category": "통합 검증 업무",
+                "sub_category": "성능 검증",
+                "hours": 1.5,
+                "content": "부하 테스트 수행",
+            },
+        ]
+    )
+    assert inferred_draft["needs_clarification"] is False
+    assert inferred_draft["missing_fields"] == []
+    assert inferred_draft["warnings"] == []
+    assert inferred_draft["items"][0]["req_depts"] == ["신속대응파트"]
+    assert inferred_draft["items"][0]["sub_categories"][0]["label"] == "기술"
+    assert inferred_draft["items"][0]["keyword"] == "기술 지원 - 일감 이관"
+    assert inferred_draft["items"][1]["keyword"] == "OS 베타 검증"
+    assert inferred_draft["items"][2]["keyword"] == "주간 보고"
+    assert inferred_draft["items"][3]["keyword"] == "성능 검증"
+    assert len(inferred_draft["auto_inferred"]) >= 5
+
+    # Incremental learning on submit updates local catalog DB
+    submit_res = svc.submit_worklog_draft(inferred_draft["draft_id"])
+    assert submit_res["ok"] is True
+    updated_cat = load_catalog(svc.catalog_path)
+    assert updated_cat is not None
+    assert updated_cat["keyword_stats"]["통합 검증 업무|베타 통합 검증(OS)|검증 계획 업무"]["OS 베타 검증"] == 4
+    assert updated_cat["dept_subcat_stats"]["신속대응파트"]["기술"] == 3
+
+    # 2) Truly ambiguous / missing critical inputs trigger needs_clarification=True:
+    ambiguous_draft = svc.draft_worklogs(
+        [
+            {
+                # Collab missing hours, requester_names, requester_depts, sub_category_2 -> flagged
+                "title": "유관 부서 요청 처리",
+                "category": "유관 부서 협업 검증",
+                "sub_category": "기술",
+                "content": "요청 처리",
+            },
+            {
+                # 진행중 missing progress & hours; 베타 통합 검증(OS) missing sub_category_2
+                "title": "베타 검증 작업",
+                "category": "통합 검증 업무",
+                "sub_category": "베타 통합 검증(OS)",
+                "status": "진행중",
+                "content": "검증 진행",
+            },
+            {
+                # 정기 보고서 with ambiguous title ("기타 문서") & missing hours -> keyword + hours flagged
+                "title": "기타 문서 정리",
+                "category": "내부 업무",
+                "sub_category": "정기 보고서",
+                "content": "정리",
+            },
+            {
+                # status="계획" without hours -> hours must NOT be flagged missing
+                "title": "내일 검증 예정",
+                "category": "통합 검증 업무",
+                "sub_category": "성능 검증",
+                "status": "계획",
+                "content": "내일 진행 예정",
+            },
+        ]
+    )
+    assert ambiguous_draft["needs_clarification"] is True
+    missing_by_item: dict[int, set[str]] = {}
+    for mf in ambiguous_draft["missing_fields"]:
+        missing_by_item.setdefault(mf["item_index"], set()).add(mf["field"])
+
+    assert missing_by_item[1] == {
+        "hours",
+        "requester_names",
+        "requester_depts",
+        "sub_category_2",
+        "keyword",
+    }
+    assert missing_by_item[2] == {"hours", "progress", "sub_category_2"}
+    assert missing_by_item[3] == {"keyword", "hours"}
+    assert 4 not in missing_by_item
