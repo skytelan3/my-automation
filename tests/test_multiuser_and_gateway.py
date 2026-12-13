@@ -512,7 +512,7 @@ def test_gateway_multiuser_rbac_session_isolation_and_waiter_routing(tmp_path: P
     finally:
         gw.stop_worker(wait=True)
 
-    # Verify AgyCliBackend build_command renders role-aware preface
+    # Verify AgyCliBackend build_command renders role-aware preface and scoped MCP allowlist
     preface_cmd = AgyCliBackend(cfg.project_dir, agy_executable="agy").build_command(
         "테스트",
         context=RequestContext(
@@ -527,6 +527,10 @@ def test_gateway_multiuser_rbac_session_isolation_and_waiter_routing(tmp_path: P
     )
     assert "role=user" in preface_cmd[-1]
     assert "본인 명의" in preface_cmd[-1]
+    assert "--dangerously-skip-permissions" not in preface_cmd
+    assert "--settings" in preface_cmd
+    settings_idx = preface_cmd.index("--settings")
+    assert '"mcp(my-automation/*)"' in preface_cmd[settings_idx + 1]
 
 
 def test_daouoffice_worklog_user_isolation_assignee_lock_and_ownership(tmp_path: Path) -> None:

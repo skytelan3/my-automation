@@ -151,6 +151,9 @@ def parse_agy_stream_line(line: str) -> dict[str, Any] | None:
     return parsed
 
 
+DEFAULT_AGY_ALLOWED_PERMISSIONS = ("mcp(my-automation/*)",)
+
+
 class AgyCliBackend:
     """Executes user prompts via headless `agy --print --output-format stream-json`."""
 
@@ -161,12 +164,18 @@ class AgyCliBackend:
         mode: str = "auto",
         model: str | None = None,
         timeout_seconds: int = 600,
+        allowed_permissions: list[str] | tuple[str, ...] | None = None,
     ) -> None:
         self.project_dir = project_dir
         self._explicit_exe = agy_executable
         self.mode = mode
         self.model = model
         self.timeout_seconds = timeout_seconds
+        self.allowed_permissions = (
+            list(allowed_permissions)
+            if allowed_permissions is not None
+            else list(DEFAULT_AGY_ALLOWED_PERMISSIONS)
+        )
 
     def _resolve_executable(self) -> str:
         if self._explicit_exe:
@@ -205,6 +214,12 @@ class AgyCliBackend:
         ]
         if self.model:
             cmd.extend(["--model", self.model])
+        if self.allowed_permissions:
+            settings_payload = json.dumps(
+                {"permissions": {"allow": list(self.allowed_permissions)}},
+                separators=(",", ":"),
+            )
+            cmd.extend(["--settings", settings_payload])
         if conversation_id:
             cmd.extend(["--conversation", conversation_id])
         cmd.append(f"--print={effective_prompt}")
@@ -323,7 +338,11 @@ class AgyCliBackend:
                 error=f"작업 시간({self.timeout_seconds}초)을 초과해 중단했습니다.",
             )
 
-        text = (final_response if final_response is not None else "".join(delta_chunks)).strip()
+        text = (
+            final_response.strip()
+            if final_response and final_response.strip()
+            else "".join(delta_chunks).strip()
+        )
         if rc != 0 or (final_status and final_status not in {"SUCCESS", "OK"}):
             err_msg = stderr_text[:400] if stderr_text else f"agy 종료 코드 {rc} ({final_status or 'ERROR'})"
             return BridgeTaskResult(
