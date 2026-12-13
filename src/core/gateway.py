@@ -38,6 +38,34 @@ from src.core.identity import (
 
 logger = logging.getLogger(__name__)
 
+_BUILTIN_COMMAND_ALIASES: dict[str, str] = {
+    "start": "help",
+    "help": "help",
+    "도움": "help",
+    "도움말": "help",
+    "new": "new",
+    "새대화": "new",
+    "초기화": "new",
+    "status": "status",
+    "상태": "status",
+    "sync": "sync",
+    "동기화": "sync",
+    "cancel": "cancel",
+    "취소": "cancel",
+}
+
+
+def _command_prefix(channel: str | None) -> str:
+    return "/" if (channel or "").strip().lower() == "telegram" else "!"
+
+
+def _parse_builtin_command(text: str) -> str | None:
+    stripped = text.strip()
+    if not stripped or stripped[0] not in {"!", "/"}:
+        return None
+    token = stripped.split()[0][1:].lower()
+    return _BUILTIN_COMMAND_ALIASES.get(token)
+
 
 def _build_system_preface(context: RequestContext | None = None) -> str:
     if context is None:
@@ -482,7 +510,7 @@ class AutomationGateway:
         waiter_id = str(waiter["waiter_id"])
         text = event.text.strip()
 
-        if text.lower() in {"/cancel", "cancel", "취소"}:
+        if text.lower() in {"/cancel", "!cancel", "!취소", "cancel", "취소"}:
             self.broker.resolve_waiter(
                 waiter_id,
                 {"ok": False, "cancelled": True, "user_message_deleted": False},
@@ -519,7 +547,7 @@ class AutomationGateway:
             self._best_effort_send(
                 adapter,
                 event.chat_id,
-                f"⚠️ {digits}자리 숫자 OTP를 다시 입력해 주세요. (취소: /cancel)",
+                f"⚠️ {digits}자리 숫자 OTP를 다시 입력해 주세요. (취소: {_command_prefix(event.channel)}cancel)",
             )
             return "otp_retry_prompted"
 
@@ -542,21 +570,26 @@ class AutomationGateway:
         return "otp_routed"
 
     def _build_help_text(self, ctx: RequestContext) -> str:
+        p = _command_prefix(ctx.channel)
         lines = [
             f"🤖 [my-automation 게이트웨이 안내] ({ctx.display_name} · {ctx.role})",
             "",
             "• 일반 메시지: Antigravity 에이전트에게 그대로 전달해 처리합니다.",
             '  예) "오늘 팀원 업무 요약해줘"',
             '  예) "내부 보안 개발 회의 3시간 등록 초안 만들어줘"',
-            "• /status : 내 작업 상태, 대화 세션, 다우오피스 세션·캐시 상태 확인",
+            f"• {p}status : 내 작업 상태, 대화 세션, 다우오피스 세션·캐시 상태 확인",
         ]
         if ctx.is_master:
-            lines.append("• /sync : [master] 다우오피스 업무구분·담당자 로컬 캐시 새로 동기화")
+            lines.append(
+                f"• {p}sync : [master] 다우오피스 업무구분·담당자 로컬 캐시 새로 동기화"
+            )
         lines.extend(
             [
-                "• /new : 내 이전 대화 맥락 초기화 (새 대화 시작)",
-                "• /cancel : 현재 실행 중인 내 작업 중단",
-                "• /help : 도움말 보기",
+                f"• {p}new : 내 이전 대화 맥락 초기화 (새 대화 시작)",
+                f"• {p}cancel : 현재 실행 중인 내 작업 중단",
+                f"• {p}help : 도움말 보기",
+                "• 한글 별칭: !상태, !새대화, !취소, !도움"
+                + (", !동기화" if ctx.is_master else ""),
             ]
         )
         return "\n".join(lines)
@@ -589,21 +622,23 @@ class AutomationGateway:
     def _handle_builtin_command(
         self, adapter: ChannelAdapter, ctx: RequestContext, cmd: str
     ) -> str | None:
-        normalized = cmd.split()[0].lower()
+        canonical = _parse_builtin_command(cmd)
+        if canonical is None:
+            return None
         target = ctx.reply_target or ""
-        if normalized in {"/start", "/help"}:
+        if canonical == "help":
             self._best_effort_send(adapter, target, self._build_help_text(ctx))
             return "command_help"
-        if normalized == "/new":
+        if canonical == "new":
             self.save_conversation_id(ctx.user_id, ctx.channel, None)
             self._best_effort_send(
                 adapter, target, "🆕 새 대화를 시작합니다. (내 이전 맥락 초기화)"
             )
             return "command_new"
-        if normalized == "/status":
+        if canonical == "status":
             self._best_effort_send(adapter, target, self._build_status_text(ctx))
             return "command_status"
-        if normalized == "/sync":
+        if canonical == "sync":
             try:
                 require_master(ctx, "gateway.cmd.sync")
             except PermissionDeniedError:
@@ -625,7 +660,7 @@ class AutomationGateway:
             except (DaouOfficeWorklogError, ValueError, RuntimeError) as exc:
                 self._best_effort_send(adapter, target, f"⚠️ 캐시 동기화 실패: {exc}")
             return "command_sync"
-        if normalized == "/cancel":
+        if canonical == "cancel":
             state = self._get_or_create_worker_state(ctx.user_id)
             with state.lock:
                 cancel_ev = state.cancel_event
@@ -735,7 +770,7 @@ class AutomationGateway:
             reply_target=event.chat_id,
         )
 
-        if text.startswith("/"):
+        if text.startswith(("!", "/")):
             handled = self._handle_builtin_command(adapter, ctx, text)
             if handled is not None:
                 return handled
@@ -891,23 +926,23 @@ class AutomationGateway:
         master = self.registry.get_master()
         channels_str = ", ".join(sorted(self.adapters.keys()))
         users_count = len(self.registry.list_users(include_disabled=False))
+        preferred = (
+            master.default_channel
+            if (master is not None and master.default_channel in self.adapters)
+            else next(iter(self.adapters.keys()), None)
+        )
+        help_cmd = f"{_command_prefix(preferred)}help"
         msg = (
             f"🟢 [my-automation 게이트웨이 시작]\n"
             f"• 채널: {channels_str}\n"
             f"• 등록된 활성 사용자: {users_count}명\n"
-            "명령어 안내는 /help 를 입력해 주세요."
+            f"명령어 안내는 {help_cmd} 를 입력해 주세요."
         )
-        if master is not None:
-            preferred = (
-                master.default_channel
-                if master.default_channel in self.adapters
-                else next(iter(self.adapters.keys()), None)
-            )
-            if preferred:
-                adapter = self.adapters[preferred]
-                target = master.channel_target(preferred) or ""
-                self._best_effort_send(adapter, target, msg)
-                return
+        if master is not None and preferred:
+            adapter = self.adapters[preferred]
+            target = master.channel_target(preferred) or ""
+            self._best_effort_send(adapter, target, msg)
+            return
 
         for adapter in self.adapters.values():
             self._best_effort_send(adapter, "", msg)

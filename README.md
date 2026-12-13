@@ -56,7 +56,7 @@ Set-Location 'C:\Users\skyte\github\my-automation'
 & "$env:LOCALAPPDATA\my_automation\.venv\Scripts\python.exe" cli.py gateway --channels telegram slack
 ```
 
-- 내장 명령: `/help`, `/status`, `/sync` (`master` 전용), `/new`, `/cancel`
+- 내장 명령: `!help`, `!status`, `!sync` (`master` 전용), `!new`, `!cancel` (한글 별칭 `!도움`, `!상태`, `!동기화`, `!새대화`, `!취소` 및 Telegram `/` 호환)
 - 일반 텍스트 입력 시 Antigravity CLI(`agy`)가 호출자 컨텍스트(`MY_AUTOMATION_*`)와 함께 MCP 도구를 호출해 중간 진행 상황을 실시간 표시하고 해당 사용자의 채널로 회신합니다.
 
 ## Antigravity MCP 연결

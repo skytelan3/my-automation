@@ -382,21 +382,37 @@ def test_gateway_with_slack_multiuser_routing_and_modal_otp(tmp_path: Path) -> N
     )
 
     # 1. Slack U_USER != D_USER must authenticate as user 'kim' (not rejected as stranger!)
-    adapter.handle_socket_request(
-        "events_api",
-        {
-            "event": {
-                "type": "message",
-                "user": "U_USER",
-                "channel": "D_USER",
-                "channel_type": "im",
-                "text": "/sync",
-                "ts": "1700.10",
-            }
-        },
-    )
-    ev_sync = adapter.poll_events(timeout_seconds=0.1)[0]
-    assert gw.handle_event(ev_sync) == "command_forbidden"
+    # Check both '!동기화' (Korean alias) and '!help'/'!도움'/'!상태' without Slack '/' collisions
+    for cmd_text, expected in [
+        ("!동기화", "command_forbidden"),
+        ("!도움", "command_help"),
+        ("!상태", "command_status"),
+    ]:
+        adapter.handle_socket_request(
+            "events_api",
+            {
+                "event": {
+                    "type": "message",
+                    "user": "U_USER",
+                    "channel": "D_USER",
+                    "channel_type": "im",
+                    "text": cmd_text,
+                    "ts": "1700.10",
+                }
+            },
+        )
+        ev_cmd = adapter.poll_events(timeout_seconds=0.1)[0]
+        assert gw.handle_event(ev_cmd) == expected
+
+    # Verify Slack help text uses '!status' and hides '!sync' from non-master
+    help_messages = [
+        k.get("text", "")
+        for m, k in web.calls
+        if m == "chat_postMessage" and "!도움" in k.get("text", "")
+    ]
+    assert help_messages
+    assert "!status" in help_messages[-1]
+    assert "!sync" not in help_messages[-1]
 
     # 2. User sends real prompt -> queued and processed under user_id='kim'
     adapter.handle_socket_request(
@@ -419,6 +435,24 @@ def test_gateway_with_slack_multiuser_routing_and_modal_otp(tmp_path: Path) -> N
         gw._get_or_create_worker_state("kim").task_queue.join()
         assert backend.calls == [{"user_id": "kim", "prompt": "오늘 팀 업무 요약해줘"}]
         assert gw.get_conversation_id("kim", "slack") == "conv-kim"
+
+        # Verify '!새대화' clears conversation_id in Slack
+        adapter.handle_socket_request(
+            "events_api",
+            {
+                "event": {
+                    "type": "message",
+                    "user": "U_USER",
+                    "channel": "D_USER",
+                    "channel_type": "im",
+                    "text": "!새대화",
+                    "ts": "1700.12",
+                }
+            },
+        )
+        ev_new = adapter.poll_events(timeout_seconds=0.1)[0]
+        assert gw.handle_event(ev_new) == "command_new"
+        assert gw.get_conversation_id("kim", "slack") is None
     finally:
         gw.stop_worker(wait=True)
 
