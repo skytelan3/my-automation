@@ -1453,3 +1453,196 @@ def test_draft_delete_worklogs_approval_and_non_master_rbac(tmp_path: Path) -> N
     assert res_ok["ok"] is True
     assert res_ok["deleted_count"] == 2
     assert len(api.deletes) == 3
+
+
+def test_daily_report_self_exclusion_deployment_label_and_no_product_id_rules(
+    tmp_path: Path,
+) -> None:
+    from src.core.profiles import AgentProfileRegistry
+
+    docs = [
+        {
+            "id": "rep-daily-variant",
+            "values": {
+                FIELD_TITLE: "[계획] 금일 일일 업무 보고",
+                FIELD_KEYWORD: "일간 보고",
+                FIELD_WORK_DATE: "20261215",
+                FIELD_ASSIGNEES: [{"id": "1001", "fullName": "홍길동 과장"}],
+                FIELD_CATEGORY: 5,
+                "_pw15689j9": 2,
+                FIELD_STATUS: 1,
+                FIELD_HOURS: 0.5,
+                FIELD_CONTENT: "[진행 업무]\n1. 배포 업무\n- 제품 배포 1건",
+                FIELD_PLAN_TITLES: ["내부 업무 - 정기 보고서"],
+                FIELD_PLAN_DETAILS: ["일간 보고 작성"],
+                FIELD_PLAN_STATUS: [1],
+            },
+        },
+        {
+            "id": "rep-keyword-only",
+            "values": {
+                FIELD_TITLE: "금일 정리",
+                FIELD_KEYWORD: "일간 업무 보고",
+                FIELD_WORK_DATE: "20261215",
+                FIELD_ASSIGNEES: [{"id": "1001", "fullName": "홍길동 과장"}],
+                FIELD_CATEGORY: 5,
+                "_pw15689j9": 2,
+                FIELD_STATUS: 1,
+                FIELD_HOURS: 0.5,
+                FIELD_CONTENT: "정리",
+            },
+        },
+        {
+            "id": "wl-real-work",
+            "values": {
+                FIELD_TITLE: "제품 배포 진행",
+                FIELD_WORK_DATE: "20261215",
+                FIELD_ASSIGNEES: [{"id": "1001", "fullName": "홍길동 과장"}],
+                FIELD_CATEGORY: 0,
+                "_t6fdejqc0": 3,
+                FIELD_STATUS: 1,
+                FIELD_HOURS: 3.0,
+                FIELD_CONTENT: "고객사A(POC) 배포",
+                FIELD_PLAN_TITLES: ["내부 업무 - 정기 보고서", "내부 업무 - 일반 문서 작성"],
+                FIELD_PLAN_DETAILS: ["일간 보고 작성", "보고서 보완"],
+                FIELD_PLAN_STATUS: [1, 1],
+            },
+        },
+    ]
+    svc = _seed_service_with_catalog(tmp_path, api_client=_DailyContextApiClient(docs))
+
+    ctx = svc.get_daily_report_context(reference_date="2026-12-15")
+    assert ctx["ok"] is True
+    assert ctx["mode_suggestion"] == "update"
+    assert [r["id"] for r in ctx["existing_daily_reports"]] == [
+        "rep-daily-variant",
+        "rep-keyword-only",
+    ]
+    assert ctx["total_worklog_docs"] == 1
+    hong = {m["full_name"]: m for m in ctx["by_member"]}["홍길동 과장"]
+    assert [w["id"] for w in hong["worklogs"]] == ["wl-real-work"]
+    assert hong["routine_plans_excluded_count"] == 1
+    assert [p["detail"] for p in hong["planned_next_items"]] == ["보고서 보완"]
+
+    # Recording the daily report itself as a 0.5h worklog draft remains supported.
+    draft = svc.draft_worklogs(
+        [
+            {
+                "title": "일간 업무 보고",
+                "category": "내부 업무",
+                "sub_category": "정기 보고서",
+                "keyword": "일간 업무 보고",
+                "work_date": "2026-12-15",
+                "hours": 0.5,
+                "content": "[진행 업무]\n1. 배포 업무\n- 제품 배포 1건: 고객사A(POC) (홍길동)",
+                "planned_next_items": [
+                    {"title": "통합 검증 업무 - 베타 통합 검증(OS)", "detail": "모듈A 100%"}
+                ],
+            }
+        ]
+    )
+    assert draft["ok"] is True
+    assert draft["items"][0]["hours"] == 0.5
+    assert draft["items"][0]["category"] == "내부 업무"
+
+    # Both daily & report profiles expose the new formatting/exclusion rules.
+    project_root = Path(__file__).resolve().parents[1]
+    reg = AgentProfileRegistry.from_config(
+        AppConfig(
+            project_dir=project_root,
+            runtime_dir=tmp_path,
+            state_dir=tmp_path / "state",
+            gcp_project_id="test-project",
+            gcp_credentials_path=tmp_path / "missing-sa.json",
+            telegram_secret_name="telegram-bot-config",
+            daouoffice_secret_name="daouoffice-credentials",
+            daouoffice_login_url="https://watchtek.daouoffice.com/login",
+        )
+    )
+    for prof_name in ("daily", "report"):
+        prof = reg.get_profile(prof_name)
+        assert prof is not None
+        inst = prof.load_instructions(cfg=svc.cfg, project_dir=project_root)
+        assert "배포 업무" in inst
+        assert "ID" in inst
+        assert "일간 보고" in inst
+
+
+def test_beta_integration_perf_security_separation_and_guidelines(tmp_path: Path) -> None:
+    from src.core.profiles import AgentProfileRegistry
+
+    cfg = _make_cfg(tmp_path)
+    svc = DaouOfficeWorklogService(cfg, api_client=_FakeApiClient())
+    fields_payload = _sample_fields()
+    for fld in fields_payload["data"]:
+        if fld["cid"] == "_t6fdejqc0":
+            fld["options"].extend(
+                [
+                    {"value": 5, "displayText": "성능 검증"},
+                    {"value": 7, "displayText": "보안 검증"},
+                ]
+            )
+        elif fld["cid"] == "_4imcyd3az":
+            fld["options"].append({"value": 6, "displayText": "성능 검증"})
+
+    catalog = build_catalog_from_api_payloads(
+        applet_id=svc.applet_id,
+        base_payload=_sample_base(),
+        fields_payload=fields_payload,
+        session_payload=_sample_session(),
+        collab_docs=_sample_collab_docs(),
+    )
+    save_catalog(svc.catalog_path, catalog)
+
+    # 1) Beta integration performance work keeps sub1="베타 통합 검증(OS)" and sub2="성능 검증",
+    #    while standalone 보안 검증 (outside beta integration) omits sub_category_2 cleanly.
+    draft = svc.draft_worklogs(
+        [
+            {
+                "title": "베타 통합 검증(OS) - 성능 검증",
+                "category": "통합 검증 업무",
+                "sub_category": "베타 통합 검증(OS)",
+                "sub_category_2": "성능 검증",
+                "hours": 3.0,
+                "content": "OS 베타 환경 내 서버 최소 사양 성능 검증 수행",
+            },
+            {
+                "title": "단독 보안 취약점 점검",
+                "category": "통합 검증 업무",
+                "sub_category": "보안 검증",
+                "hours": 2.0,
+                "content": "비베타 신규 모듈 보안 검증 수행",
+            },
+        ]
+    )
+    assert draft["ok"] is True
+    assert draft["needs_clarification"] is False
+    assert draft["missing_fields"] == []
+    assert [s["label"] for s in draft["items"][0]["sub_categories"]] == [
+        "베타 통합 검증(OS)",
+        "성능 검증",
+    ]
+    assert [s["label"] for s in draft["items"][1]["sub_categories"]] == ["보안 검증"]
+    assert draft["items"][1]["keyword"] == "보안 검증"
+
+    # 2) worklog / daily / report profiles load the beta vs standalone separation rules.
+    project_root = Path(__file__).resolve().parents[1]
+    reg = AgentProfileRegistry.from_config(
+        AppConfig(
+            project_dir=project_root,
+            runtime_dir=tmp_path,
+            state_dir=tmp_path / "state",
+            gcp_project_id="test-project",
+            gcp_credentials_path=tmp_path / "missing-sa.json",
+            telegram_secret_name="telegram-bot-config",
+            daouoffice_secret_name="daouoffice-credentials",
+            daouoffice_login_url="https://watchtek.daouoffice.com/login",
+        )
+    )
+    for prof_name in ("worklog", "daily", "report"):
+        prof = reg.get_profile(prof_name)
+        assert prof is not None
+        inst = prof.load_instructions(cfg=cfg, project_dir=project_root)
+        assert "베타 통합 검증" in inst
+        assert "성능 검증" in inst
+        assert "보안 검증" in inst

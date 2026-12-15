@@ -123,12 +123,22 @@ def _parse_builtin_command(text: str) -> str | None:
     return _BUILTIN_COMMAND_ALIASES.get(token)
 
 
-def _build_system_preface(
+GUIDELINES_INLINE = "inline"
+GUIDELINES_ON_DEMAND = "on_demand"
+
+
+def build_agent_instructions(
     context: RequestContext | None = None,
     profile: AgentProfile | None = None,
     cfg: AppConfig | None = None,
     project_dir: Path | None = None,
+    guideline_mode: str = GUIDELINES_INLINE,
 ) -> str:
+    """Caller/RBAC/profile instructions shared by every backend.
+
+    `inline` pastes the profile's guideline files in full (agy behaviour). `on_demand` lists only
+    their section index and tells the agent to fetch sections via `get_work_guidelines`.
+    """
     if context is None:
         channel_label = "telegram"
         caller_line = "- 호출자: master (관리자)\n"
@@ -158,9 +168,24 @@ def _build_system_preface(
     extra_inst = ""
     if profile is not None:
         profile_line = f"- 에이전트 프로필: {profile.display_name} (`{profile.name}`)\n"
-        loaded_inst = profile.load_instructions(cfg=cfg, project_dir=project_dir)
+        on_demand = guideline_mode == GUIDELINES_ON_DEMAND
+        loaded_inst = profile.load_instructions(
+            cfg=cfg, project_dir=project_dir, include_files=not on_demand
+        )
         if loaded_inst:
             extra_inst = f"\n[프로필 지침]\n{loaded_inst}\n"
+        if on_demand:
+            from src.core.guidelines import build_index, profile_documents
+
+            docs = profile_documents(profile, cfg=cfg, project_dir=project_dir)
+            if docs:
+                extra_inst += (
+                    "\n[팀 표준 지침 목차]\n"
+                    "아래 지침 본문은 `get_work_guidelines(document, section)` 도구로 필요한 섹션만 조회하세요. "
+                    "업무 이력·일간 보고 초안 생성/수정 전에는 관련 섹션을 반드시 먼저 조회하고, "
+                    "같은 대화에서 이미 조회한 섹션은 다시 조회하지 마세요. 단순 조회·질문에는 조회하지 않아도 됩니다.\n"
+                    f"{build_index(docs)}\n"
+                )
 
     return (
         f"[{channel_label.upper()} 게이트웨이 요청] 이 메시지는 사용자의 {channel_label} 채널에서 전달되었습니다.\n"
@@ -171,9 +196,18 @@ def _build_system_preface(
         "필요 시 my-automation MCP 도구를 사용하고, 다우오피스 업무 이력 등록·수정·삭제·일간 보고 작성 시에는 "
         "반드시 daouoffice_get_catalog → daouoffice_draft_worklog(또는 daouoffice_draft_update_worklog / daouoffice_draft_delete_worklog) → "
         "daouoffice_submit_worklog(채널 승인) 절차를 따르며 비밀번호·쿠키·원본 OTP는 절대 출력하지 마세요."
-        f"{extra_inst}\n\n"
-        "사용자 요청:\n"
+        f"{extra_inst}"
     )
+
+
+def _build_system_preface(
+    context: RequestContext | None = None,
+    profile: AgentProfile | None = None,
+    cfg: AppConfig | None = None,
+    project_dir: Path | None = None,
+) -> str:
+    body = build_agent_instructions(context, profile=profile, cfg=cfg, project_dir=project_dir)
+    return f"{body}\n\n사용자 요청:\n"
 
 
 @dataclass(frozen=True)
@@ -252,6 +286,9 @@ NON_MASTER_DENY_PERMISSIONS = (
 class AgyCliBackend:
     """Executes user prompts via headless `agy --print --output-format stream-json`."""
 
+    name = "agy"
+    session_namespace: str | None = None
+
     def __init__(
         self,
         project_dir: Path,
@@ -296,6 +333,10 @@ class AgyCliBackend:
             "agy CLI 실행 파일을 찾을 수 없습니다. PATH, %LOCALAPPDATA%\\agy\\bin\\agy.exe 또는 ~/.gemini/bin/agy.exe를 확인해 주세요."
         )
 
+    def resolve_model(self, profile: AgentProfile | None = None) -> str | None:
+        """Model actually requested from the CLI (None means the CLI default)."""
+        return self.model or (profile.model if profile else None)
+
     def build_command(
         self,
         prompt: str,
@@ -310,7 +351,7 @@ class AgyCliBackend:
             if conversation_id
             else f"{_build_system_preface(context, profile=profile, cfg=self.cfg, project_dir=self.project_dir)}{prompt}"
         )
-        effective_model = self.model or (profile.model if profile else None)
+        effective_model = self.resolve_model(profile)
         effective_effort = self.effort or (profile.effort if profile else None)
         effective_agent = self.agent or (profile.agent if profile else None)
         effective_perms = (
@@ -390,7 +431,7 @@ class AgyCliBackend:
         duration_seconds: float | None = None
         last_step_label: str | None = None
         timed_out = False
-        reported_model: str | None = self.model or (profile.model if profile else None)
+        reported_model: str | None = self.resolve_model(profile)
         reported_turns: int | None = None
         result_usage: dict[str, Any] | None = None
         step_usages: list[dict[str, Any]] = []
@@ -617,6 +658,7 @@ class AutomationGateway:
         max_concurrent_users: int | None = None,
         profile_registry: AgentProfileRegistry | None = None,
         history_store: RequestHistoryStore | None = None,
+        max_conversation_turns: int | None = None,
     ) -> None:
         self.cfg = cfg
         self.adapters: dict[str, ChannelAdapter] = {
@@ -632,6 +674,16 @@ class AutomationGateway:
         self.history = history_store or RequestHistoryStore(cfg.history_db_path)
         self.poll_timeout = poll_timeout
         self.progress_interval_seconds = progress_interval_seconds
+        # Start a fresh agent conversation once this many requests reused the same one
+        # (re-reading an ever-growing history dominates token usage). 0 disables the limit.
+        self.max_conversation_turns = max(
+            0,
+            int(
+                max_conversation_turns
+                if max_conversation_turns is not None
+                else getattr(cfg, "max_conversation_turns", 5)
+            ),
+        )
         if max_concurrent_users is None:
             enabled_users = len(self.registry.list_users(include_disabled=False))
             resolved_slots = max(2, enabled_users * 2)
@@ -669,27 +721,55 @@ class AutomationGateway:
         self, user_id: str, channel: str, profile_name: str | None = None
     ) -> Path:
         safe_ch = re.sub(r"[^a-zA-Z0-9_-]", "_", (channel or "default").strip().lower())
+        # Conversation ids are backend-specific: keep non-agy backends in their own files so
+        # switching backends never feeds an agy conversation id to another CLI (or vice versa).
+        namespace = getattr(self.backend, "session_namespace", None)
+        suffix = (
+            f"__{re.sub(r'[^a-zA-Z0-9_-]', '_', str(namespace))}" if namespace else ""
+        )
         if not profile_name or profile_name.strip().lower() == "default":
-            return self.cfg.user_state_dir(user_id, "gateway") / f"session_{safe_ch}.json"
+            return self.cfg.user_state_dir(user_id, "gateway") / f"session_{safe_ch}{suffix}.json"
         safe_prof = validate_profile_name(profile_name)
         return (
             self.cfg.user_state_dir(user_id, "gateway")
-            / f"session_{safe_ch}_{safe_prof}.json"
+            / f"session_{safe_ch}_{safe_prof}{suffix}.json"
         )
+
+    def model_for_profile(self, profile: AgentProfile | None) -> str | None:
+        """Model the active backend will request for this profile (None = CLI default)."""
+        resolver = getattr(self.backend, "resolve_model", None)
+        if callable(resolver):
+            try:
+                return resolver(profile)
+            except TypeError:
+                pass
+        return getattr(self.backend, "model", None) or (profile.model if profile else None)
+
+    def get_conversation_state(
+        self, user_id: str, channel: str, profile_name: str | None = None
+    ) -> tuple[str | None, int]:
+        """Load (conversation_id, completed request turns) scoped to (user_id, channel[, profile])."""
+        path = self._session_path(user_id, channel, profile_name=profile_name)
+        if not path.is_file():
+            return None, 0
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None, 0
+        if not isinstance(data, dict):
+            return None, 0
+        cid = data.get("conversation_id")
+        try:
+            turns = max(0, int(data.get("turns") or 0))
+        except (TypeError, ValueError):
+            turns = 0
+        return (str(cid).strip() if cid else None), turns
 
     def get_conversation_id(
         self, user_id: str, channel: str, profile_name: str | None = None
     ) -> str | None:
         """Load persisted conversation_id scoped to (user_id, channel[, profile])."""
-        path = self._session_path(user_id, channel, profile_name=profile_name)
-        if not path.is_file():
-            return None
-        try:
-            data = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            return None
-        cid = data.get("conversation_id") if isinstance(data, dict) else None
-        return str(cid).strip() if cid else None
+        return self.get_conversation_state(user_id, channel, profile_name=profile_name)[0]
 
     def save_conversation_id(
         self,
@@ -697,12 +777,16 @@ class AutomationGateway:
         channel: str,
         conversation_id: str | None,
         profile_name: str | None = None,
+        turns: int = 0,
     ) -> None:
-        """Persist conversation_id scoped to (user_id, channel[, profile])."""
+        """Persist conversation_id (and its turn count) scoped to (user_id, channel[, profile])."""
         path = self._session_path(user_id, channel, profile_name=profile_name)
         path.parent.mkdir(parents=True, exist_ok=True)
+        payload: dict[str, Any] = {"conversation_id": conversation_id}
+        if conversation_id:
+            payload["turns"] = max(0, int(turns))
         path.write_text(
-            json.dumps({"conversation_id": conversation_id}, ensure_ascii=False, indent=2),
+            json.dumps(payload, ensure_ascii=False, indent=2),
             encoding="utf-8",
         )
 
@@ -946,7 +1030,7 @@ class AutomationGateway:
             "",
         ]
         for prof in self.profile_registry.list_profiles():
-            model_txt = prof.model or "CLI 기본값"
+            model_txt = self.model_for_profile(prof) or "CLI 기본값"
             alias_txt = ", ".join(f"{p}{a}" for a in prof.aliases) if prof.aliases else prof.name
             lines.append(f"• `{prof.name}` ({prof.display_name}) → `{model_txt}`")
             lines.append(f"  {prof.description} | 별칭: {alias_txt}")
@@ -1090,7 +1174,7 @@ class AutomationGateway:
                     self._best_effort_send(
                         adapter,
                         target,
-                        f"🎛️ 기본 프로필을 `{matched.name}` ({matched.display_name} · `{matched.model or 'CLI 기본값'}`)로 고정했습니다.",
+                        f"🎛️ 기본 프로필을 `{matched.name}` ({matched.display_name} · `{self.model_for_profile(matched) or 'CLI 기본값'}`)로 고정했습니다.",
                     )
                     result_code = "command_profile"
         elif canonical == "sync":
@@ -1312,9 +1396,7 @@ class AutomationGateway:
             state.cancel_event = cancel_ev
 
         status_msg_id: str | None = None
-        effective_model = getattr(self.backend, "model", None) or (
-            profile.model if profile else None
-        )
+        effective_model = self.model_for_profile(profile)
         badge = ""
         if profile is not None:
             badge_inner = f"{profile.display_name} · {effective_model}" if effective_model else profile.display_name
@@ -1337,11 +1419,29 @@ class AutomationGateway:
                 last_edit_at[0] = now
 
         profile_key = profile.name if profile else None
+        rollover_note = ""
         try:
             with self._concurrency_sem:
-                conv_id = self.get_conversation_id(
+                conv_id, prior_turns = self.get_conversation_state(
                     ctx.user_id, ctx.channel, profile_name=profile_key
                 )
+                if (
+                    conv_id
+                    and self.max_conversation_turns > 0
+                    and prior_turns >= self.max_conversation_turns
+                ):
+                    rollover_note = (
+                        f"\n🔄 대화가 {self.max_conversation_turns}턴을 넘어 새 대화로 시작했습니다 "
+                        "(이전 대화 맥락은 이어지지 않습니다)."
+                    )
+                    conv_id = None
+                    prior_turns = 0
+                    if status_msg_id is not None:
+                        adapter.edit_message(
+                            target,
+                            status_msg_id,
+                            f"⏳ 요청을 접수했습니다.{badge} 처리 중...{rollover_note}",
+                        )
                 result = self._invoke_backend(
                     prompt,
                     conversation_id=conv_id,
@@ -1351,11 +1451,13 @@ class AutomationGateway:
                     profile=profile,
                 )
             if result.conversation_id:
+                continued = bool(conv_id) and result.conversation_id == conv_id
                 self.save_conversation_id(
                     ctx.user_id,
                     ctx.channel,
                     result.conversation_id,
                     profile_name=profile_key,
+                    turns=(prior_turns + 1) if continued else 1,
                 )
 
             dur = (
@@ -1413,7 +1515,7 @@ class AutomationGateway:
                 adapter.edit_message(target, status_msg_id, "🛑 작업이 취소되었습니다.")
                 return
             if result.ok:
-                adapter.edit_message(target, status_msg_id, f"✅ 처리 완료{dur}")
+                adapter.edit_message(target, status_msg_id, f"✅ 처리 완료{dur}{rollover_note}")
                 adapter.send_long_message(safe_response, target_id=target)
                 if isinstance(delegated_meta, dict):
                     req_ch = str(delegated_meta.get("requester_channel") or "").strip().lower()

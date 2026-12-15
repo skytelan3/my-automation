@@ -13,6 +13,29 @@ from src.core.config import AppConfig
 PROFILE_NAME_RE = re.compile(r"^[a-zA-Z0-9_-]{1,64}$")
 
 
+def resolve_instruction_path(
+    entry: str,
+    project_dir: Path | None,
+    runtime_dir: Path | None,
+) -> Path | None:
+    """Map an instructions_files entry to a path; `local:` entries live under the runtime dir.
+
+    Rejects empty entries and any `..` traversal. Does not check existence.
+    """
+    cleaned = (entry or "").strip()
+    if not cleaned:
+        return None
+    if cleaned.startswith("local:"):
+        rel = cleaned[len("local:") :].strip().replace("\\", "/").lstrip("/")
+        base = runtime_dir
+    else:
+        rel = cleaned.replace("\\", "/").lstrip("/")
+        base = project_dir
+    if base is None or not rel or ".." in rel.split("/"):
+        return None
+    return base / rel
+
+
 def validate_profile_name(name: str) -> str:
     """Validate an agent profile identifier."""
     cleaned = (name or "").strip().lower()
@@ -34,6 +57,8 @@ class AgentProfile:
     effort: str | None = None
     agent: str | None = None
     priority: int = 0
+    claude_model: str | None = None
+    claude_effort: str | None = None
     allowed_permissions: tuple[str, ...] = ("mcp(my-automation/*)",)
     denied_permissions: tuple[str, ...] = ()
     aliases: tuple[str, ...] = ()
@@ -66,6 +91,12 @@ class AgentProfile:
             str(self.agent).strip() if self.agent is not None and str(self.agent).strip() else None,
         )
         object.__setattr__(self, "priority", int(self.priority))
+        for attr, lower in (("claude_model", False), ("claude_effort", True)):
+            val = getattr(self, attr)
+            cleaned_val = str(val).strip() if val is not None and str(val).strip() else None
+            if cleaned_val is not None and lower:
+                cleaned_val = cleaned_val.lower()
+            object.__setattr__(self, attr, cleaned_val)
         object.__setattr__(
             self,
             "allowed_permissions",
@@ -103,32 +134,36 @@ class AgentProfile:
             tuple(str(f).strip() for f in (self.instructions_files or ()) if str(f).strip()),
         )
 
+    def guideline_paths(
+        self,
+        cfg: AppConfig | None = None,
+        project_dir: Path | None = None,
+    ) -> list[Path]:
+        """Resolve configured instructions_files to existing files (repo-relative or `local:`)."""
+        resolved_proj = cfg.project_dir if cfg is not None else project_dir
+        resolved_rt = cfg.runtime_dir if cfg is not None else None
+        paths: list[Path] = []
+        for entry in self.instructions_files:
+            target_path = resolve_instruction_path(entry, resolved_proj, resolved_rt)
+            if target_path is not None and target_path.is_file():
+                paths.append(target_path)
+        return paths
+
     def load_instructions(
         self,
         cfg: AppConfig | None = None,
         project_dir: Path | None = None,
+        include_files: bool = True,
     ) -> str:
-        """Load inline extra_instructions plus any configured repo/local guideline files."""
+        """Load inline extra_instructions plus (optionally) the configured guideline files."""
         parts: list[str] = []
         if self.extra_instructions:
             parts.append(self.extra_instructions)
+        if not include_files:
+            return "\n\n".join(parts)
 
-        resolved_proj = cfg.project_dir if cfg is not None else project_dir
-        resolved_rt = cfg.runtime_dir if cfg is not None else None
-        for entry in self.instructions_files:
-            cleaned = entry.strip()
-            if not cleaned:
-                continue
-            target_path: Path | None = None
-            if cleaned.startswith("local:"):
-                rel = cleaned[len("local:") :].strip().replace("\\", "/").lstrip("/")
-                if resolved_rt is not None and rel and ".." not in rel.split("/"):
-                    target_path = resolved_rt / rel
-            else:
-                rel = cleaned.replace("\\", "/").lstrip("/")
-                if resolved_proj is not None and rel and ".." not in rel.split("/"):
-                    target_path = resolved_proj / rel
-            if target_path is not None and target_path.is_file():
+        for target_path in self.guideline_paths(cfg=cfg, project_dir=project_dir):
+            if target_path.is_file():
                 try:
                     content = target_path.read_text(encoding="utf-8").strip()
                 except OSError:
@@ -160,6 +195,8 @@ class AgentProfile:
             effort=data.get("effort"),
             agent=data.get("agent"),
             priority=int(data.get("priority", 0)),
+            claude_model=data.get("claude_model"),
+            claude_effort=data.get("claude_effort"),
             allowed_permissions=perms,
             denied_permissions=tuple(data.get("denied_permissions") or ()),
             aliases=tuple(data.get("aliases") or ()),

@@ -67,7 +67,7 @@ ALL_SUBCATEGORY_CIDS = tuple(
     cid for cids in CATEGORY_SUBFIELD_MAP.values() for cid in cids
 )
 _STANDALONE_INTEGRATION_SUB1 = frozenset(
-    {"성능 검증", "시험 자동화 연구", "TC 설계·구성", "연구 노트 작성", "검증 방법론 연구"}
+    {"성능 검증", "보안 검증", "시험 자동화 연구", "TC 설계·구성", "연구 노트 작성", "검증 방법론 연구"}
 )
 logger = logging.getLogger(__name__)
 
@@ -144,16 +144,30 @@ def _format_ymd(raw: Any) -> str | None:
 
 def _is_daily_report_doc(item: dict[str, Any]) -> bool:
     title = str(item.get("title") or "")
-    if "일간" not in title or "회의" in title:
+    title_compact = title.replace(" ", "")
+    if not title_compact or "회의" in title_compact:
         return False
-    if "보고" in title:
+    if any(
+        tok in title_compact
+        for tok in ("일간보고", "일간업무보고", "일일보고", "일일업무보고")
+    ) or (("일간" in title_compact or "일일" in title_compact) and "보고" in title_compact):
         return True
+    kw_compact = str(item.get("keyword") or "").replace(" ", "")
     if item.get("category") == "내부 업무":
-        return any(
+        is_regular_report = any(
             str(sub.get("label") or "") == "정기 보고서"
             for sub in (item.get("sub_categories") or [])
             if isinstance(sub, dict)
         )
+        if is_regular_report and (
+            "일간" in title_compact
+            or "일일" in title_compact
+            or any(
+                tok in kw_compact
+                for tok in ("일간보고", "일간업무보고", "일일보고", "일일업무보고")
+            )
+        ):
+            return True
     return False
 
 
@@ -170,6 +184,10 @@ _ROUTINE_EXACT_DETAILS = frozenset(
         "협업 대응",
         "일감 이관 및 문의 대응",
         "문의 대응 및 일감 이관",
+        "일간 보고",
+        "일간 업무 보고",
+        "일간 보고 작성",
+        "일일 보고",
     }
 )
 _SPECIFIC_PLAN_RE = re.compile(r"#\d+|\d+\s*%")
@@ -182,7 +200,17 @@ def _is_routine_plan_item(plan: dict[str, Any]) -> bool:
     detail_compact = detail_txt.replace(" ", "")
     if any(
         tok in compact
-        for tok in ("일간회의", "주간회의", "일반회의", "상시업무", "상시대응")
+        for tok in (
+            "일간회의",
+            "주간회의",
+            "일반회의",
+            "상시업무",
+            "상시대응",
+            "일간보고",
+            "일간업무보고",
+            "일일보고",
+            "일일업무보고",
+        )
     ):
         return True
     if detail_txt in _ROUTINE_EXACT_DETAILS:

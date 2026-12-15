@@ -26,6 +26,7 @@ from src.apps.daouoffice import (  # noqa: E402
 from src.core.authz import PermissionDeniedError, require_master  # noqa: E402
 from src.core.channels import ChannelError, ChannelRouter  # noqa: E402
 from src.core.config import AppConfig, load_config  # noqa: E402
+from src.core.guidelines import read_guideline  # noqa: E402
 from src.core.history import RequestHistoryStore  # noqa: E402
 from src.core.identity import RequestContext, UserRegistry  # noqa: E402
 from src.core.vault import GcpVaultService  # noqa: E402
@@ -55,6 +56,23 @@ def user_whoami() -> dict[str, Any]:
         return {"ok": True, **ctx.to_safe_dict()}
     except (PermissionError, ValueError) as exc:
         return {"ok": False, "error": str(exc), "permission_denied": isinstance(exc, PermissionError)}
+
+
+@mcp.tool()
+def get_work_guidelines(document: str = "", section: str = "") -> dict[str, Any]:
+    """Read team guideline documents on demand (worklog / daily report rules).
+
+    No arguments: list documents and their section headings. `document` (e.g. 'worklog_guidelines')
+    alone returns the whole document; add `section` (number like '2' / '3-1', or part of a heading,
+    comma-separated for several) to return only those sections. Read the relevant sections before
+    drafting or updating worklogs and daily reports; no need to re-read within the same conversation.
+    """
+    try:
+        cfg = load_config()
+        _current_context(cfg)
+        return read_guideline(cfg, document=document, section=section)
+    except (PermissionError, ValueError, OSError) as exc:
+        return {"ok": False, "error": str(exc)}
 
 
 @mcp.tool()

@@ -42,6 +42,10 @@ class AppConfig:
     daouoffice_login_url: str
     slack_secret_name: str = DEFAULT_SLACK_SECRET_NAME
     daily_report_slack_channel: str | None = None
+    agent_backend: str = "agy"
+    claude_master_permission_mode: str = "acceptEdits"
+    claude_use_api_key: bool = False
+    max_conversation_turns: int = 5
 
     @property
     def users_registry_path(self) -> Path:
@@ -124,4 +128,21 @@ def load_config(runtime_dir: Path | None = None) -> AppConfig:
         ),
         slack_secret_name=_setting("SLACK_SECRET_NAME", DEFAULT_SLACK_SECRET_NAME),
         daily_report_slack_channel=_setting("DAILY_REPORT_SLACK_CHANNEL") or None,
+        agent_backend=_setting("AUTOMATION_BACKEND", "agy").lower(),
+        claude_master_permission_mode=_setting(
+            "CLAUDE_MASTER_PERMISSION_MODE", "acceptEdits"
+        ),
+        claude_use_api_key=_setting("CLAUDE_USE_API_KEY", "").lower()
+        in {"1", "true", "yes", "on"},
+        max_conversation_turns=_int_setting(_setting("MAX_CONVERSATION_TURNS"), 5),
     )
+
+
+def _int_setting(raw: str, default: int) -> int:
+    """Parse a non-negative int setting; fall back to default on empty/invalid input."""
+    if not raw:
+        return default
+    try:
+        return max(0, int(raw))
+    except ValueError:
+        return default

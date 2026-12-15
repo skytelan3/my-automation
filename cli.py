@@ -30,7 +30,8 @@ from src.core.channels.slack import (
     discover_slack_users,
 )
 from src.core.config import load_config
-from src.core.gateway import AgyCliBackend, AutomationGateway
+from src.core.backends import SUPPORTED_BACKENDS, create_backend, describe_backend
+from src.core.gateway import AutomationGateway
 from src.core.history import RequestHistoryStore
 from src.core.identity import (
     ROLE_MASTER,
@@ -686,6 +687,7 @@ def cmd_gateway(
     model: str | None = None,
     poll_timeout: int = 20,
     task_timeout: int = 600,
+    backend_name: str | None = None,
 ) -> int:
     """Start the multi-channel / multi-user AutomationGateway daemon."""
     logging.basicConfig(
@@ -736,17 +738,13 @@ def cmd_gateway(
     )
     broker = InteractionBroker(cfg.app_state_dir("interaction_broker"))
     profile_reg = AgentProfileRegistry.from_config(cfg)
-    backend = AgyCliBackend(
-        project_dir=cfg.project_dir,
-        mode=mode,
-        model=model,
-        timeout_seconds=task_timeout,
-        cfg=cfg,
+    backend = create_backend(
+        cfg, backend_name, mode=mode, model=model, task_timeout=task_timeout
     )
-    exe = backend._resolve_executable()
+    backend_line = describe_backend(backend)
     users_count = len(registry.list_users(include_disabled=False))
     profiles_summary = ", ".join(
-        f"{p.name}={model or p.model or 'CLI기본'}" for p in profile_reg.list_profiles()
+        f"{p.name}={backend.resolve_model(p) or 'CLI기본'}" for p in profile_reg.list_profiles()
     )
     gw = AutomationGateway(
         cfg=cfg,
@@ -760,9 +758,11 @@ def cmd_gateway(
     print(
         f"[my-automation] AutomationGateway를 시작합니다.\n"
         f"  - workspace : {cfg.project_dir}\n"
-        f"  - agy cli   : {exe} (mode={mode})\n"
+        f"  - backend   : {backend.name}\n"
+        f"  - {backend_line}\n"
         f"  - channels  : {', '.join(adapters.keys())}\n"
         f"  - users     : {users_count}명 / 동시 슬롯: {gw.max_concurrent_users} ({cfg.users_registry_path})\n"
+        f"  - sessions  : {gw.max_conversation_turns or '무제한'}턴마다 새 대화 (MAX_CONVERSATION_TURNS)\n"
         f"  - profiles  : {profiles_summary}\n"
         f"  - broker    : {broker.broker_dir}\n"
         "종료하려면 Ctrl+C 를 누르세요."
@@ -776,26 +776,22 @@ def cmd_telegram_bridge(
     model: str | None = None,
     poll_timeout: int = 20,
     task_timeout: int = 600,
+    backend_name: str | None = None,
 ) -> int:
-    """Start the Telegram <-> Antigravity CLI bidirectional bridge daemon."""
+    """Start the Telegram <-> agent CLI bidirectional bridge daemon."""
     logging.basicConfig(
         level=logging.INFO,
         format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
     )
     cfg = load_config()
     telegram = TelegramService.from_vault(cfg)
-    backend = AgyCliBackend(
-        project_dir=cfg.project_dir,
-        mode=mode,
-        model=model,
-        timeout_seconds=task_timeout,
-        cfg=cfg,
+    backend = create_backend(
+        cfg, backend_name, mode=mode, model=model, task_timeout=task_timeout
     )
-    exe = backend._resolve_executable()
     print(
         f"[my-automation] Telegram 브리지를 시작합니다.\n"
         f"  - workspace : {cfg.project_dir}\n"
-        f"  - agy cli   : {exe} (mode={mode})\n"
+        f"  - {describe_backend(backend)}\n"
         f"  - broker    : {cfg.app_state_dir('interaction_broker')}\n"
         "종료하려면 Ctrl+C 를 누르세요."
     )
@@ -1058,9 +1054,15 @@ def build_parser() -> argparse.ArgumentParser:
         "--mode",
         choices=["auto", "accept-edits", "plan"],
         default="auto",
-        help="Antigravity CLI 실행 모드 (기본: auto)",
+        help="Antigravity CLI 실행 모드 (agy 백엔드 전용, 기본: auto)",
     )
-    p_gw.add_argument("--model", default=None, help="사용할 모델 지정")
+    p_gw.add_argument(
+        "--backend",
+        choices=list(SUPPORTED_BACKENDS),
+        default=None,
+        help="에이전트 백엔드 (기본: config.env의 AUTOMATION_BACKEND, 미설정 시 agy)",
+    )
+    p_gw.add_argument("--model", default=None, help="사용할 모델 지정 (모든 프로필에 우선 적용)")
     p_gw.add_argument("--poll-timeout", type=int, default=20, help="채널 폴링 대기 시간(초)")
     p_gw.add_argument("--task-timeout", type=int, default=600, help="단일 요청 최대 실행 시간(초)")
 
@@ -1072,7 +1074,13 @@ def build_parser() -> argparse.ArgumentParser:
         "--mode",
         choices=["auto", "accept-edits", "plan"],
         default="auto",
-        help="Antigravity CLI 실행 모드 (기본: auto)",
+        help="Antigravity CLI 실행 모드 (agy 백엔드 전용, 기본: auto)",
+    )
+    p_tg_bridge.add_argument(
+        "--backend",
+        choices=list(SUPPORTED_BACKENDS),
+        default=None,
+        help="에이전트 백엔드 (기본: config.env의 AUTOMATION_BACKEND, 미설정 시 agy)",
     )
     p_tg_bridge.add_argument(
         "--model",
@@ -1207,6 +1215,7 @@ def main(argv: list[str] | None = None) -> int:
             model=args.model,
             poll_timeout=args.poll_timeout,
             task_timeout=args.task_timeout,
+            backend_name=args.backend,
         )
     if args.command == "telegram-bridge":
         return cmd_telegram_bridge(
@@ -1214,6 +1223,7 @@ def main(argv: list[str] | None = None) -> int:
             model=args.model,
             poll_timeout=args.poll_timeout,
             task_timeout=args.task_timeout,
+            backend_name=args.backend,
         )
     return 1
 

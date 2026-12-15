@@ -24,6 +24,7 @@
   - `src/core/channels/`: 채널 추상화(`InteractionChannel`, `ChannelAdapter`, `BoundChannel`), `TelegramChannelAdapter`, `SlackChannelAdapter`(Socket Mode · Block Kit · Modal OTP), `ChannelRouter`
   - `src/core/telegram.py`: Telegram Bot API 클라이언트 (OTP 입력 자동 삭제, 인라인 승인 버튼, 브로커 연동)
   - `src/core/gateway.py` (`telegram_bridge.py` 호환): 멀티채널·멀티유저 `AutomationGateway` & `AgyCliBackend` (`agy` CLI 백엔드)
+  - `src/core/claude_backend.py` / `src/core/backends.py`: 선택형 `ClaudeCliBackend` (`claude -p` 헤드리스) 및 백엔드 선택 팩토리 (기본값 `agy`)
   - `src/apps/daouoffice/`: 다우오피스 2FA 로그인(`auth.py`), 로컬 기준 정보 캐시(`catalog.py`), 팀원 업무/일간 보고 컨텍스트 조회·초안·수정·승인 등록·공용 Slack 채널 자동 공유(`worklog.py`)
   - `src/mcp_server.py`: Antigravity Stdio MCP 서버 (`my-automation`, 도구 15종)
   - `cli.py`: 로컬 점검·사용자 관리·게이트웨이 실행 CLI
@@ -57,6 +58,26 @@ Set-Location 'C:\Users\skyte\github\my-automation'
 # 또는 텔레그램 + 슬랙 동시 실행:
 & "$env:LOCALAPPDATA\my_automation\.venv\Scripts\python.exe" cli.py gateway --channels telegram slack
 ```
+
+### 에이전트 백엔드 선택 (`agy` 기본 / `claude` 선택)
+
+- 우선순위: `--backend` 옵션 > `config.env`의 `AUTOMATION_BACKEND` > 기본값 `agy`
+  ```powershell
+  & "$env:LOCALAPPDATA\my_automation\.venv\Scripts\python.exe" cli.py gateway --channels telegram slack --backend claude
+  ```
+- `claude` 백엔드는 로컬 `claude` 로그인(Claude Pro 등 구독)으로 실행되며, 기본적으로 `ANTHROPIC_API_KEY`/`ANTHROPIC_AUTH_TOKEN`을 자식 프로세스에서 제거해 API 과금으로 넘어가지 않게 합니다(`CLAUDE_USE_API_KEY=true`로 API 키 사용).
+- 프로필별 모델은 `agent_profiles.json`의 `claude_model`/`claude_effort`로 지정합니다 (`worklog`·`daily`=`haiku`, `report`·`default`=`sonnet`). `model`은 `agy` 전용입니다.
+- MCP 서버는 `%LOCALAPPDATA%\my_automation\state\gateway\claude_mcp_config.json`으로 자동 연결되며(`--strict-mcp-config`), 사용자 전역 설정·훅은 불러오지 않습니다(`--setting-sources project,local`).
+- 토큰 절감: 게이트웨이 실행에만 전용 시스템 프롬프트(`--system-prompt-file`)를 쓰고 내장 도구(Read/Edit/Bash 등)는 제외합니다(`--tools ""`). Claude Code 전역 설정·기본 시스템 프롬프트는 그대로 유지됩니다. 게이트웨이를 통한 코드 수정은 지원하지 않습니다.
+- 팀 표준 지침(`instructions_files`)은 본문 대신 목차만 시스템 프롬프트에 넣고, 에이전트가 MCP `get_work_guidelines(document, section)`으로 필요한 섹션만 조회합니다 (`agy` 백엔드는 기존처럼 본문 전체 포함).
+- 권한: 일반 팀원은 `dontAsk` 모드 + `my-automation` MCP만 허용, 파일·명령·URL 도구 차단. `master`는 `CLAUDE_MASTER_PERMISSION_MODE`(기본 `acceptEdits`; 셸 명령은 자동 거부)로 실행됩니다.
+- 대화 세션은 백엔드별로 분리 저장되어(`session_*__claude.json`) 백엔드를 바꿔도 서로 섞이지 않습니다.
+
+### 대화 턴 제한 (모든 백엔드 공통)
+
+- 같은 대화를 `MAX_CONVERSATION_TURNS`(기본 `5`)회 이어 쓰면 다음 요청은 새 대화로 시작하고, 상태 메시지에 안내 문구를 표시합니다. 대화가 길어질수록 매 호출마다 이전 기록 전체를 다시 읽어 토큰이 급증하는 것을 막기 위한 설정입니다.
+- `config.env`에 `MAX_CONVERSATION_TURNS=0`을 지정하면 제한을 끕니다. `!new`로 언제든 수동 초기화할 수 있습니다.
+- ⚠️ 개인 구독(Claude Pro·Google AI Pro 등)은 개인 용도 전제입니다. 팀원 요청까지 처리하는 팀봇으로 운영하려면 API 키 또는 기업/팀 플랜을 사용하세요.
 
 - 내장 명령: `!help`, `!status`, `!profile`, `!history`, `!sync` (`master` 전용), `!new`, `!cancel` (한글 별칭 `!도움`, `!상태`, `!프로필`, `!이력`, `!동기화`, `!새대화`, `!취소` 및 Telegram `/` 호환)
 - **에이전트 프로필 (모델 분리)**: `agent_profiles.json`에 사전 정의됨 (`cli.py profiles`로 조회, `%LOCALAPPDATA%\my_automation\agent_profiles.json`으로 로컬 오버라이드 가능)
